@@ -1075,6 +1075,15 @@ many = describe(["demo.list_notes", "demo.read_note", "demo.nope"])
         except OSError:
             pass
 
+        # (c) spawn_detached creates missing parent directories for its log file.
+        nested_log = self.home / "fresh_dir" / "sub" / "worker.log"
+        pid = procutil.spawn_detached([sys.executable, "-c", "print('ok')"], str(nested_log))
+        self.assertIsInstance(pid, int)
+        deadline = time.monotonic() + 3.0
+        while (not nested_log.exists() or procutil.pid_alive(pid)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(nested_log.is_file())
+
     def test_P28_sandbox_check_mode_never_executes_program(self):
         from codemode_runtime.executor import RUNNER_SOURCE, SubprocessExecutor
 
@@ -1099,6 +1108,54 @@ many = describe(["demo.list_notes", "demo.read_note", "demo.nope"])
         finally:
             proc.kill()
             executor.close()
+
+    def test_P30_commands_per_tool_serial_and_child_output(self):
+        trace_file = self.home / "serial_trace.txt"
+        serial_script = (
+            "import sys, time, pathlib;"
+            "p = pathlib.Path(sys.argv[1]);"
+            "f = p.open('a', encoding='utf-8'); f.write('start\\n'); f.close();"
+            "time.sleep(0.15);"
+            "f = p.open('a', encoding='utf-8'); f.write('end\\n'); f.close();"
+            "print('done')"
+        )
+        child_script = (
+            "import subprocess, sys;"
+            "r = subprocess.run([sys.executable, '-c', 'print(\"from-grandchild\")'], capture_output=True, text=True);"
+            "print(r.stdout.strip())"
+        )
+        config = config_from_dict({
+            "connectors": {
+                "ci": {
+                    "type": "commands",
+                    "tools": {
+                        "slow_serial": {
+                            "command": [sys.executable, "-c", serial_script, str(trace_file)],
+                            "serial": True,
+                        },
+                        "with_child": {
+                            "command": [sys.executable, "-c", child_script],
+                        },
+                    },
+                }
+            },
+            "policy": {"default": "allow"},
+        }, "test")
+        runtime = Runtime(config, self.home, agent="test")
+        self.addCleanup(runtime.close)
+
+        res = runtime.execute('''
+out = parallel([
+    ("ci.slow_serial", {}),
+    ("ci.slow_serial", {}),
+    ("ci.with_child", {}),
+])
+[o["stdout"].strip() for o in out]
+''')
+        self.assertEqual(res.get("status"), "completed", res)
+        self.assertEqual(res.get("result"), ["done", "done", "from-grandchild"])
+        events = trace_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(events, ["start", "end", "start", "end"], events)
 
 
 if __name__ == "__main__":

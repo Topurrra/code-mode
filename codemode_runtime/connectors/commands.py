@@ -38,13 +38,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import PathBase
 from ..errors import ConfigError, ToolFailure
-from ..procutil import child_options, kill_tree
+from ..procutil import child_options, contain, kill_tree, release
 from . import CallContext, Connector
 from .mcp_stdio import check_inherit_env, host_env, resolve_env
 
-TOOL_KEYS = {"description", "command", "params", "env", "allow_env", "timeout_s", "cwd", "ok_exit_codes"}
-PARAM_KEYS = {"type", "description", "default", "enum"}
+TOOL_KEYS = {"description", "command", "params", "env", "allow_env", "timeout_s", "cwd", "ok_exit_codes", "serial"}
+PARAM_KEYS = {"type", "description", "default", "enum", "items"}
 PARAM_TYPES = ("string", "integer", "number", "boolean", "array")
+_ITEM_TYPES = ("string", "integer", "number")
+_ITEM_KEYS = {"type", "description", "enum"}
 DEFAULT_OUTPUT_CHARS = 20000
 _PLACEHOLDER = re.compile(r"\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -113,6 +115,16 @@ def validate_spec(name: str, spec: Dict[str, Any]) -> None:
                 raise _fail("%s.params.%s.type" % (at, param), "must be one of %s" % ", ".join(PARAM_TYPES))
             if "enum" in schema and (not isinstance(schema["enum"], list) or not schema["enum"]):
                 raise _fail("%s.params.%s.enum" % (at, param), "must be a non-empty list")
+            if "items" in schema:
+                if schema.get("type", "string") != "array":
+                    raise _fail("%s.params.%s.items" % (at, param), "is only allowed when type is 'array'")
+                items = schema["items"]
+                if not isinstance(items, dict) or (set(items) - _ITEM_KEYS):
+                    raise _fail("%s.params.%s.items" % (at, param), "must be an object with keys from: %s" % ", ".join(sorted(_ITEM_KEYS)))
+                if items.get("type", "string") not in _ITEM_TYPES:
+                    raise _fail("%s.params.%s.items.type" % (at, param), "must be one of %s" % ", ".join(_ITEM_TYPES))
+                if "enum" in items and (not isinstance(items["enum"], list) or not items["enum"]):
+                    raise _fail("%s.params.%s.items.enum" % (at, param), "must be a non-empty list")
             if "default" in schema:
                 problem = _check_value(schema, schema["default"])
                 if problem:
@@ -150,6 +162,8 @@ def validate_spec(name: str, spec: Dict[str, Any]) -> None:
             raise _fail(at + ".ok_exit_codes", "must be a non-empty list of whole numbers")
         if "cwd" in raw and not isinstance(raw["cwd"], str):
             raise _fail(at + ".cwd", "must be a string")
+        if "serial" in raw and not isinstance(raw["serial"], bool):
+            raise _fail(at + ".serial", "must be true or false")
 
 
 def _required(params: Dict[str, Any], name: str, command: List[Any]) -> bool:
@@ -170,18 +184,38 @@ def required_params(tool: Dict[str, Any]) -> List[str]:
     return [name for name in params if _required(params, name, tool["command"])]
 
 
+def _check_scalar(kind: str, value: Any) -> bool:
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    return False
+
+
 def _check_value(schema: Dict[str, Any], value: Any) -> str:
     """Why ``value`` does not fit a parameter, or an empty string."""
     kind = schema.get("type", "string")
-    ok = {
-        "string": isinstance(value, str),
-        "integer": isinstance(value, int) and not isinstance(value, bool),
-        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
-        "boolean": isinstance(value, bool),
-        "array": isinstance(value, list) and all(isinstance(v, (str, int, float)) and not isinstance(v, bool) for v in value),
-    }[kind]
-    if not ok:
-        return "must be %s, got %s" % ("a list of strings or numbers" if kind == "array" else kind, type(value).__name__)
+    if kind == "array":
+        items = schema.get("items")
+        if not isinstance(value, list):
+            return "must be a list of strings or numbers, got %s" % type(value).__name__
+        if isinstance(items, dict):
+            item_kind = items.get("type", "string")
+            item_enum = items.get("enum")
+            for idx, entry in enumerate(value):
+                if not _check_scalar(item_kind, entry):
+                    return "item %d must be %s, got %s" % (idx, item_kind, type(entry).__name__)
+                if item_enum is not None and entry not in item_enum:
+                    return "item %d must be one of %s, got %r" % (idx, ", ".join(repr(v) for v in item_enum), entry)
+        elif not all(isinstance(v, (str, int, float)) and not isinstance(v, bool) for v in value):
+            return "must be a list of strings or numbers, got %s" % type(value).__name__
+    else:
+        if not _check_scalar(kind, value):
+            return "must be %s, got %s" % (kind, type(value).__name__)
     if "enum" in schema and value not in schema["enum"]:
         return "must be one of %s, got %r" % (", ".join(repr(v) for v in schema["enum"]), value)
     return ""
@@ -309,7 +343,12 @@ class CommandsConnector(Connector):
             properties = {name: dict(schema, type=schema.get("type", "string")) for name, schema in tool.get("params", {}).items()}
             for schema in properties.values():
                 if schema["type"] == "array":
-                    schema["items"] = {"type": "string"}
+                    if isinstance(schema.get("items"), dict):
+                        items = dict(schema["items"])
+                        items.setdefault("type", "string")
+                        schema["items"] = items
+                    else:
+                        schema["items"] = {"type": "string"}
             if tool.get("allow_env"):
                 properties["env"] = {
                     "type": "object", "additionalProperties": {"type": "string"},
@@ -381,6 +420,7 @@ class CommandsConnector(Connector):
             proc = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd, **child_options()
             )
+            contain(proc)
         except OSError as exc:
             if sink is not None:
                 sink.close()
@@ -427,6 +467,13 @@ class CommandsConnector(Connector):
         finally:
             with self._lock:
                 self._running.pop(ctx.seq, None)
+            release(proc)
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
             if sink is not None:
                 sink.close()
         budget = int(self._spec.get("max_output_chars", DEFAULT_OUTPUT_CHARS))
@@ -478,27 +525,31 @@ class _Capture:
         self._keep = self._KEEP if keep is None else keep
         self._head = bytearray()
         self._tail = bytearray()
+        self._lock = threading.Lock()
         self.total = 0
         self.lost = 0  # bytes that are in neither end
 
     def add(self, chunk: bytes) -> None:
-        self.total += len(chunk)
-        room = self._keep - len(self._head)
-        if room > 0:
-            self._head.extend(chunk[:room])
-            chunk = chunk[room:]
-        if chunk:
-            self._tail.extend(chunk)
-            excess = len(self._tail) - self._keep
-            if excess > 0:
-                self.lost += excess
-                del self._tail[:excess]
+        with self._lock:
+            self.total += len(chunk)
+            room = self._keep - len(self._head)
+            if room > 0:
+                self._head.extend(chunk[:room])
+                chunk = chunk[room:]
+            if chunk:
+                self._tail.extend(chunk)
+                excess = len(self._tail) - self._keep
+                if excess > 0:
+                    self.lost += excess
+                    del self._tail[:excess]
 
     def data(self) -> bytes:
-        return bytes(self._head) + bytes(self._tail)
+        with self._lock:
+            return bytes(self._head) + bytes(self._tail)
 
     def last_line(self) -> str:
-        tail = bytes(self._tail[-2000:] or self._head[-2000:])
+        with self._lock:
+            tail = bytes(self._tail[-2000:] or self._head[-2000:])
         lines = [line.strip() for line in decode_output(tail).splitlines() if line.strip()]
         return lines[-1] if lines else ""
 

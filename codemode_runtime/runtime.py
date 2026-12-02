@@ -85,7 +85,15 @@ class Runtime:
                 for name, spec in self.config.connectors.items()
             }
             gates = {name: concurrency_limit(spec) for name, spec in self.config.connectors.items() if concurrency_limit(spec)}
-            serial = {name: list(spec["serial"]) for name, spec in self.config.connectors.items() if spec.get("serial")}
+            serial: Dict[str, List[str]] = {}
+            for name, spec in self.config.connectors.items():
+                names = list(spec.get("serial") or [])
+                if spec.get("type") == "commands":
+                    for tool_name, tool_spec in (spec.get("tools") or {}).items():
+                        if tool_spec.get("serial") is True and tool_name not in names:
+                            names.append(tool_name)
+                if names:
+                    serial[name] = names
             hint = ""
             if self.config.path is None:
                 hint = (

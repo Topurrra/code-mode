@@ -892,6 +892,41 @@ class CommandTools(unittest.TestCase):
         self.assertTrue(legacy.startswith("caf") and legacy.endswith("\n") and "\r" not in legacy)
         self.assertEqual(decode_output(b""), "")
 
+    def test_P29_commands_array_items_and_per_tool_serial(self):
+        from pathlib import Path as _Path
+        from codemode_runtime.connectors.commands import CommandsConnector
+
+        valid = {
+            "type": "commands",
+            "tools": {
+                "run_ids": {
+                    "command": ["prog", "{ids}"],
+                    "params": {
+                        "ids": {"type": "array", "items": {"type": "integer", "enum": [1, 2, 3]}, "default": [1, 2]},
+                    },
+                    "serial": True,
+                }
+            },
+        }
+        validate_spec("ci", valid)
+        check_args("ci.run_ids", valid["tools"]["run_ids"], {"ids": [1, 3]})
+        for bad_args in ({"ids": ["1"]}, {"ids": [True]}, {"ids": [4]}):
+            with self.assertRaises(ToolFailure):
+                check_args("ci.run_ids", valid["tools"]["run_ids"], bad_args)
+
+        for bad_spec in (
+            self.spec(params={"x": {"type": "string", "items": {"type": "string"}}}),
+            self.spec(params={"x": {"type": "array", "items": {"type": "object"}}}),
+            self.spec(params={"x": {"type": "array", "items": {"type": "integer", "enum": []}}}),
+            self.spec(params={"x": {"type": "array", "items": {"type": "integer"}, "default": ["bad"]}}),
+            self.spec(serial="yes"),
+        ):
+            with self.assertRaises(ConfigError, msg=repr(bad_spec)):
+                validate_spec("ci", bad_spec)
+
+        listed = CommandsConnector("ci", valid, _Path(".")).list_tools()
+        self.assertEqual(listed[0]["inputSchema"]["properties"]["ids"]["items"], {"type": "integer", "enum": [1, 2, 3]})
+
 
 class HttpApiTools(unittest.TestCase):
     BASE = "https://api.example.com/v1"

@@ -422,6 +422,10 @@ MUTANTS += [
     ("daemon: falls back to re-running after request was sent", "codemode_runtime/cli.py",
      "except (ConnectionRefusedError, FileNotFoundError):\n        return None",
      "except (ConnectionRefusedError, FileNotFoundError, daemon.DaemonDeliveryError):\n        return None", UNIT),
+    ("commands: array items validation is skipped", "codemode_runtime/connectors/commands.py",
+     "        if isinstance(items, dict):", "        if False:", UNIT),
+    ("commands: per-tool serial flag is ignored", "codemode_runtime/runtime.py",
+     'if tool_spec.get("serial") is True and tool_name not in names:', "if False:", UNIT),
 ]
 
 

@@ -177,6 +177,7 @@ def start_daemon(runtime: Runtime, idle_s: float = 300.0) -> Dict[str, Any]:
         argv += ["--config", str(runtime.config.path)]
     argv += ["--home", os.path.abspath(str(runtime.home)), "--agent=" + runtime.agent, "daemon", "run", "--idle-s", str(idle_s)]
     root = str(runtime.config.root) if runtime.config.root is not None else None
+    Path(runtime.home).mkdir(parents=True, exist_ok=True)
     log_path = os.path.join(str(runtime.home), "daemon.log")
     procutil.spawn_detached(argv, log_path, cwd=root)
     deadline = time.monotonic() + 5.0

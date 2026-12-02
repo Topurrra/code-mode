@@ -815,3 +815,10 @@ Each item has an ID that the tests quote.
   already-running daemon on the next call.
 - **P28** `sandbox_runner.py` in `check` mode (`"check": True`) must inspect
   the AST and return `done` without executing the program body.
+- **P29** `commands` connector array parameters must accept `"items"` (type
+  `string`, `integer`, or `number` and optional `enum`), validate array items
+  at config load and call time, and preserve the declared `items` schema in
+  `list_tools()`.
+- **P30** `"serial": true` on a `commands` tool must serialize calls to that
+  tool within `parallel()` without blocking unrelated tools on the same
+  connector, and grandchild process output must still be captured cleanly.

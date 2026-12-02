@@ -308,8 +308,9 @@ control. Declare those commands and they are tools:
               "timeout_s": 1800},
     "test":  {"description": "Run the tests, or the ones that match.",
               "command": ["ctest", "--test-dir", "build", "--output-on-failure", {"if": "only", "then": ["-R", "{only}"]}],
-              "params": {"only": {"type": "string"}},
+              "params": {"only": {"type": "array", "items": {"type": "string"}}},
               "allow_env": ["CTEST_*"],
+              "serial": true,
               "timeout_s": 900},
     "status": {"command": ["git", "status", "--short"]}
   }
@@ -317,9 +318,12 @@ control. Declare those commands and they are tools:
 ```
 
 - `{name}` in an element is replaced by the parameter. A list parameter
-  that is a whole element becomes one argument per item.
+  that is a whole element becomes one argument per item; `"type": "array"`
+  accepts `"items": {"type": "string" | "integer" | "number", "enum": [...]}`.
   `{"if": "name", "then": [...]}` adds arguments only when the parameter
   was given. `{{` and `}}` are literal braces.
+- `"serial": true` on a tool runs calls to that tool one at a time within a
+  program or server without serializing unrelated tools on the same connector.
 - **No shell runs the command.** A value with spaces or `;` in it is one
   argument. There is no tool that takes an arbitrary command line unless
   you declare one, and then the policy applies to it by name.

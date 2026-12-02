@@ -272,7 +272,11 @@ def spawn_detached(argv: List[str], log_path: Optional[str] = None, cwd: Optiona
     Its stdout and stderr go to ``log_path``: a worker that dies at startup
     must leave a reason somewhere.
     """
-    sink = open(log_path, "ab") if log_path else open(os.devnull, "wb")
+    if log_path:
+        os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
+        sink = open(log_path, "ab")
+    else:
+        sink = open(os.devnull, "wb")
     try:
         options: Dict[str, Any] = dict(stdin=subprocess.DEVNULL, stdout=sink, stderr=sink, cwd=cwd, close_fds=True)
         if not IS_WINDOWS:
