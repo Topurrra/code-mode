@@ -843,6 +843,263 @@ many = describe(["demo.list_notes", "demo.read_note", "demo.nope"])
         t.join(timeout=5.0)
         self.assertFalse(daemon.info_path(self.home).exists())
 
+    def test_P25_http_pool_retries_only_safe_methods_on_dropped_keepalive(self):
+        import socket as _sock
+        import urllib.error as _uerr
+        from codemode_runtime.connectors.http_pool import HttpConnectionPool
+
+        def run_sequence(method: str):
+            hits: List[str] = []
+            srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            srv.settimeout(5.0)
+            port = srv.getsockname()[1]
+
+            def read_req(sock_conn: Any) -> bytes:
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = sock_conn.recv(4096)
+                    if not chunk:
+                        return buf
+                    buf += chunk
+                hdr, _, rest = buf.partition(b"\r\n\r\n")
+                cl = 0
+                for hline in hdr.split(b"\r\n"):
+                    if hline.lower().startswith(b"content-length:"):
+                        cl = int(hline.split(b":", 1)[1].strip())
+                while len(rest) < cl:
+                    chunk = sock_conn.recv(4096)
+                    if not chunk:
+                        break
+                    rest += chunk
+                return hdr
+
+            def serve() -> None:
+                try:
+                    # Conn 1: serve warm request, then read 2nd request completely and drop without replying.
+                    c1, _ = srv.accept()
+                    with c1:
+                        c1.settimeout(2.0)
+                        req1 = read_req(c1)
+                        if req1:
+                            hits.append("warm:" + req1.decode("ascii", "replace").splitlines()[0])
+                            c1.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        try:
+                            req2 = read_req(c1)
+                            if req2:
+                                hits.append("drop:" + req2.decode("ascii", "replace").splitlines()[0])
+                        except OSError:
+                            pass
+                    # If the client retries on a 2nd socket, answer it.
+                    srv.settimeout(0.4)
+                    try:
+                        c2, _ = srv.accept()
+                    except _sock.timeout:
+                        return
+                    with c2:
+                        c2.settimeout(2.0)
+                        req3 = read_req(c2)
+                        if req3:
+                            hits.append("retry:" + req3.decode("ascii", "replace").splitlines()[0])
+                            c2.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nretry")
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
+
+            th = threading.Thread(target=serve, daemon=True)
+            th.start()
+            pool = HttpConnectionPool()
+            try:
+                with pool.open("GET", "http://127.0.0.1:%d/warm" % port, {}, None, 2.0) as r1:
+                    self.assertEqual(r1.read(), b"ok")
+                if method == "GET":
+                    with pool.open("GET", "http://127.0.0.1:%d/item" % port, {}, None, 2.0) as r2:
+                        body = r2.read()
+                    self.assertEqual(body, b"retry")
+                else:
+                    with self.assertRaises(_uerr.URLError):
+                        pool.open(method, "http://127.0.0.1:%d/item" % port, {}, b"{}", 2.0)
+            finally:
+                pool.close()
+                th.join(timeout=5.0)
+            return hits
+
+        get_hits = run_sequence("GET")
+        self.assertEqual(len([h for h in get_hits if "/item" in h]), 2, get_hits)
+
+        for unsafe in ("POST", "DELETE"):
+            unsafe_hits = run_sequence(unsafe)
+            self.assertEqual(len([h for h in unsafe_hits if "/item" in h]), 1, (unsafe, unsafe_hits))
+
+    def test_P26_mcp_http_and_sse_block_redirects_even_under_proxy(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from codemode_runtime.connectors.mcp_http import McpHttpConnector, McpSseConnector
+
+        target_headers: List[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:%d/secret" % self.server.server_port)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/secret":
+                    target_headers.append(self.headers.get("Authorization") or "")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_port
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        base = "http://127.0.0.1:%d" % port
+        headers = {"Authorization": "Bearer super-secret-token"}
+
+        http_conn = McpHttpConnector("r", {"type": "mcp-http", "url": base + "/redirect", "headers": headers}, 2.0)
+        self.addCleanup(http_conn.close)
+        http_conn._pool.should_bypass = lambda _scheme: True  # exercise urllib proxy path
+        with self.assertRaises(ToolFailure) as ctx1:
+            http_conn.list_tools()
+        self.assertIn("302", ctx1.exception.message)
+        self.assertEqual(target_headers, [])
+
+        sse_conn = McpSseConnector("s", {"type": "mcp-sse", "url": base + "/sse", "headers": headers}, 2.0)
+        sse_conn._post_url = base + "/redirect"
+        with self.assertRaises(ToolFailure) as ctx2:
+            sse_conn._send({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        self.assertIn("302", ctx2.exception.message)
+        self.assertEqual(target_headers, [])
+
+        from codemode_runtime.connectors.openapi import OpenApiConnector
+
+        api_conn = OpenApiConnector("a", {"spec": "unused.json"}, 2.0)
+        self.addCleanup(api_conn.close)
+        api_conn._pool.should_bypass = lambda _scheme: True
+        with self.assertRaises(ToolFailure) as ctx3:
+            api_conn._send("POST /redirect", "POST", base + "/redirect", base, headers, b"{}", 2.0)
+        self.assertIn("302", ctx3.exception.message)
+        self.assertEqual(target_headers, [])
+
+    def test_P27_daemon_delivery_error_oversize_and_config_stamp(self):
+        import socket as _sock
+        from codemode_runtime import cli, daemon
+        from codemode_runtime.config import load_config
+
+        cfg_path = self.home / "codemode.json"
+        cfg_path.write_text(json.dumps({"connectors": {"demo": {"type": "demo"}}, "policy": {"default": "allow"}}), encoding="utf-8")
+        config = load_config(cfg_path)
+        runtime = Runtime(config, self.home, agent="test")
+        self.addCleanup(runtime.close)
+
+        # (a) Mock daemon answers ping, receives run request, then drops socket without replying.
+        srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(5.0)
+        port = srv.getsockname()[1]
+        stop_mock = threading.Event()
+        seen_ops: List[str] = []
+
+        def mock_daemon() -> None:
+            try:
+                while not stop_mock.is_set():
+                    try:
+                        c, _ = srv.accept()
+                    except _sock.timeout:
+                        continue
+                    with c:
+                        line = c.recv(65536).decode("utf-8", "replace").strip()
+                        if not line:
+                            continue
+                        req = json.loads(line)
+                        op = req.get("op")
+                        seen_ops.append(str(op))
+                        if op == "ping":
+                            c.sendall(json.dumps({"ok": True, "payload": {"pid": os.getpid()}}).encode("utf-8") + b"\n")
+                        elif op == "oversize":
+                            c.sendall((b'{"ok":true,"payload":{"x":"' + b"a" * 4096 + b'"}}\n'))
+                        # op == "run": intentionally close without replying
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        th = threading.Thread(target=mock_daemon, daemon=True)
+        th.start()
+        self.addCleanup(lambda: (stop_mock.set(), th.join(timeout=3.0)))
+
+        daemon._write_info(daemon.info_path(self.home), {
+            "pid": os.getpid(),
+            "port": port,
+            "token": "tok",
+            "config": str(cfg_path),
+            "config_stamp": daemon.config_stamp(cfg_path),
+            "started_at": time.time(),
+            "idle_s": 60.0,
+        })
+
+        with self.assertRaises(daemon.DaemonDeliveryError):
+            cli._via_daemon(runtime, {"op": "run", "code": "1 + 1"})
+        self.assertIn("run", seen_ops)
+
+        with self.assertRaises(daemon.DaemonDeliveryError) as ov:
+            daemon.daemon_request(self.home, {"op": "oversize"}, max_response_bytes=1024)
+        self.assertIn("exceeded", ov.exception.message)
+
+        # (b) Config stamp changes when config file is edited.
+        before = daemon.config_stamp(cfg_path)
+        self.assertIsNotNone(before)
+        time.sleep(0.02)
+        cfg_path.write_text(json.dumps({"connectors": {"demo": {"type": "demo"}}, "policy": {"default": "deny"}}), encoding="utf-8")
+        after = daemon.config_stamp(cfg_path)
+        self.assertNotEqual(before, after)
+        stop_mock.set()
+        try:
+            daemon.info_path(self.home).unlink()
+        except OSError:
+            pass
+
+    def test_P28_sandbox_check_mode_never_executes_program(self):
+        from codemode_runtime.executor import RUNNER_SOURCE, SubprocessExecutor
+
+        executor = SubprocessExecutor()
+        proc = executor.start()
+        try:
+            proc.send({"op": "init", "runner": RUNNER_SOURCE})
+            ready = proc.recv(5.0)
+            self.assertEqual(ready.get("op"), "ready")
+            proc.send({
+                "op": "run",
+                "code": "raise RuntimeError('must not run')",
+                "state": {},
+                "args": {},
+                "helpers": {},
+                "check": True,
+            })
+            frame = proc.recv(5.0)
+            self.assertEqual(frame.get("op"), "done")
+            self.assertIs(frame.get("ok"), True)
+            self.assertIsInstance(frame.get("result"), dict)
+        finally:
+            proc.kill()
+            executor.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -802,3 +802,16 @@ Each item has an ID that the tests quote.
 - **P24** The optional local idle-timeout daemon must reject unauthenticated
   requests, serve `run` / `search` / `describe` / `check` across calls, and exit
   cleanly on `stop` or idle timeout while removing its info file.
+- **P25** The HTTP/1.1 keep-alive connection pool must retry a dropped stale
+  socket only for safe, idempotent methods (`GET`, `HEAD`, `OPTIONS`) and never
+  replay `POST` or `DELETE` writes onto a second connection.
+- **P26** `mcp-http` (including when `HTTP(S)_PROXY` bypasses the pool) and
+  `mcp-sse` must never automatically follow 3xx redirects or forward configured
+  `Authorization` headers to a redirect target.
+- **P27** Once the CLI has written a request to the local daemon socket, a
+  dropped connection, timeout, or oversized response must raise
+  `DaemonDeliveryError` instead of falling back to an in-process execution that
+  could run a write twice, and editing the config file must invalidate an
+  already-running daemon on the next call.
+- **P28** `sandbox_runner.py` in `check` mode (`"check": True`) must inspect
+  the AST and return `done` without executing the program body.

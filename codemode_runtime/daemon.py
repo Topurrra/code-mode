@@ -24,11 +24,28 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from . import procutil
-from .errors import CodemodeError, NotFoundError, ToolFailure, UsageError
+from .errors import CodemodeError, EXIT_FAILED, NotFoundError, ToolFailure, UsageError
 from .jsonutil import dumps_line
 from .runtime import Runtime
 
 _MAX_REQ_BYTES = 16 * 1024 * 1024
+
+
+class DaemonDeliveryError(CodemodeError):
+    """Raised when the request was already handed to the daemon and delivery failed or timed out."""
+
+    exit_code = EXIT_FAILED
+    kind = "DaemonDeliveryError"
+
+
+def config_stamp(path: Optional[Path]) -> Optional[str]:
+    if path is None:
+        return None
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    return "%s:%d:%d" % (os.path.abspath(str(path)), st.st_size, st.st_mtime_ns)
 
 
 def info_path(home: Path) -> Path:
@@ -65,25 +82,52 @@ def read_info(home: Path) -> Optional[Dict[str, Any]]:
     return data
 
 
-def daemon_request(home: Path, req: Dict[str, Any], timeout_s: float = 120.0) -> Dict[str, Any]:
+def daemon_request(
+    home: Path, req: Dict[str, Any], timeout_s: float = 120.0, max_response_bytes: int = 0
+) -> Dict[str, Any]:
     info = read_info(home)
     if info is None:
         raise ConnectionRefusedError("no daemon running")
+    limit = int(max_response_bytes) if max_response_bytes > 0 else _MAX_REQ_BYTES
     payload = dict(req, token=info["token"])
-    with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=max(0.5, float(timeout_s))) as sock:
-        sock.settimeout(max(0.5, float(timeout_s)))
-        sock.sendall(dumps_line(payload))
-        buf = bytearray()
-        while len(buf) <= _MAX_REQ_BYTES:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            nl = chunk.find(b"\n")
-            if nl != -1:
-                buf.extend(chunk[:nl])
-                break
-            buf.extend(chunk)
-    return json.loads(buf.decode("utf-8"))
+    timeout = max(0.5, float(timeout_s))
+    with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=timeout) as sock:
+        sent = False
+        try:
+            sock.settimeout(timeout)
+            sent = True
+            sock.sendall(dumps_line(payload))
+            buf = bytearray()
+            overflow = False
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                nl = chunk.find(b"\n")
+                if nl != -1:
+                    buf.extend(chunk[:nl])
+                    if len(buf) > limit:
+                        overflow = True
+                    break
+                buf.extend(chunk)
+                if len(buf) > limit:
+                    overflow = True
+                    break
+            if overflow:
+                raise DaemonDeliveryError(
+                    "daemon response exceeded %d bytes" % limit,
+                    hint="The request was already sent to the local daemon; check 'executions' before retrying.",
+                )
+            return json.loads(buf.decode("utf-8"))
+        except DaemonDeliveryError:
+            raise
+        except (OSError, ValueError) as exc:
+            if sent:
+                raise DaemonDeliveryError(
+                    "lost connection or timed out waiting for local daemon: %s" % exc,
+                    hint="The request was already sent to the local daemon and may have run. Check 'executions' before retrying.",
+                ) from exc
+            raise
 
 
 def daemon_status(home: Path) -> Dict[str, Any]:
@@ -123,7 +167,10 @@ def daemon_stop(home: Path) -> Dict[str, Any]:
 def start_daemon(runtime: Runtime, idle_s: float = 300.0) -> Dict[str, Any]:
     status = daemon_status(runtime.home)
     if status.get("running"):
-        return status
+        info = read_info(runtime.home)
+        if info is not None and info.get("config_stamp") == config_stamp(runtime.config.path):
+            return status
+        daemon_stop(runtime.home)
     package = os.path.dirname(os.path.abspath(__file__))
     argv = [sys.executable, os.path.join(package, "__main__.py")]
     if runtime.config.path is not None:
@@ -196,9 +243,12 @@ def serve_daemon(runtime: Runtime, idle_s: float = 300.0) -> None:
         "port": port,
         "token": token,
         "config": str(runtime.config.path) if runtime.config.path else None,
+        "config_stamp": config_stamp(runtime.config.path),
         "started_at": time.time(),
         "idle_s": idle_limit,
     })
+
+    req_limit = max(_MAX_REQ_BYTES, int(runtime.config.limits.get("max_value_bytes", 0)) * 2 + 1024 * 1024)
 
     def handle_conn(conn: socket.socket) -> None:
         with state_lock:
@@ -207,7 +257,7 @@ def serve_daemon(runtime: Runtime, idle_s: float = 300.0) -> None:
         try:
             conn.settimeout(30.0)
             buf = bytearray()
-            while len(buf) <= _MAX_REQ_BYTES:
+            while len(buf) <= req_limit:
                 chunk = conn.recv(65536)
                 if not chunk:
                     break

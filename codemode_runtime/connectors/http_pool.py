@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import http.client
 import io
-import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
+
+_SAFE_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 class PooledResponse:
@@ -89,11 +90,13 @@ class HttpConnectionPool:
         self._idle_ttl = float(idle_ttl_s)
         self._lock = threading.Lock()
         self._idle: Dict[Tuple[str, str, int], List[Tuple[http.client.HTTPConnection, float]]] = {}
-        self._ssl_ctx: Optional[ssl.SSLContext] = None
+        self._ssl_ctx: Any = None
         self._closed = False
 
-    def _ssl(self) -> ssl.SSLContext:
+    def _ssl(self) -> Any:
         if self._ssl_ctx is None:
+            import ssl
+
             self._ssl_ctx = ssl.create_default_context()
         return self._ssl_ctx
 
@@ -176,7 +179,7 @@ class HttpConnectionPool:
                     conn.close()
                 except Exception:
                     pass
-                if reused and attempt == 1:
+                if reused and attempt == 1 and method.upper() in _SAFE_RETRY_METHODS:
                     continue
                 raise urllib.error.URLError(exc)
             except ValueError:

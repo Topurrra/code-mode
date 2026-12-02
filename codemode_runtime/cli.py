@@ -368,13 +368,17 @@ def cmd_cancel(runtime: Runtime, args: argparse.Namespace, as_json: bool) -> int
 
 def _via_daemon(runtime: Runtime, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Send ``req`` through the local daemon, starting it if needed. Returns
-    None if the daemon could not be started so callers can fall back cleanly."""
+    None only if connecting to the daemon failed before sending the request."""
     from . import daemon
 
     try:
         daemon.start_daemon(runtime)
-        resp = daemon.daemon_request(runtime.home, req)
-    except (OSError, ValueError, CodemodeError):
+    except (OSError, CodemodeError):
+        return None
+    max_resp = max(16 * 1024 * 1024, int(runtime.config.limits.get("max_value_bytes", 0)) * 2 + 1024 * 1024)
+    try:
+        resp = daemon.daemon_request(runtime.home, req, max_response_bytes=max_resp)
+    except (ConnectionRefusedError, FileNotFoundError):
         return None
     if not resp.get("ok"):
         err = resp.get("error") or {}

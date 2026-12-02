@@ -43,6 +43,17 @@ _AUTH_HINT = (
 )
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an answer, not an instruction. Following one would send
+    the connector's headers to an address that came from the other side."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def iter_sse(lines: Iterator[bytes]) -> Iterator[Tuple[str, str]]:
     """Parse a ``text/event-stream`` into (event name, data) pairs.
 
@@ -159,7 +170,7 @@ class McpHttpConnector(_HttpBase):
         scheme = urllib.parse.urlsplit(self._url).scheme.lower()
         if self._pool.should_bypass(scheme):
             request = urllib.request.Request(self._url, data=data, headers=headers, method="POST")
-            response: Any = urllib.request.urlopen(request, timeout=max(0.1, timeout))
+            response: Any = _NO_REDIRECT_OPENER.open(request, timeout=max(0.1, timeout))
         else:
             response = self._pool.open("POST", self._url, headers, data, timeout, error_threshold=400)
         if initializing and response.headers.get("Mcp-Session-Id"):
@@ -279,7 +290,7 @@ class McpHttpConnector(_HttpBase):
                     headers["Mcp-Session-Id"] = session
                     scheme = urllib.parse.urlsplit(self._url).scheme.lower()
                     if self._pool.should_bypass(scheme):
-                        urllib.request.urlopen(urllib.request.Request(self._url, headers=headers, method="DELETE"), timeout=3).close()
+                        _NO_REDIRECT_OPENER.open(urllib.request.Request(self._url, headers=headers, method="DELETE"), timeout=3).close()
                     else:
                         self._pool.open("DELETE", self._url, headers, None, 3.0, error_threshold=400).close()
                 except Exception:
@@ -385,7 +396,7 @@ class McpSseConnector(_HttpBase):
         headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self._post_url, data=json.dumps(message).encode("utf-8"), headers=headers, method="POST")
         try:
-            urllib.request.urlopen(request, timeout=30).close()
+            _NO_REDIRECT_OPENER.open(request, timeout=30).close()
         except urllib.error.HTTPError as exc:
             raise self._http_failure(exc, str(message.get("method") or "a reply"))
         except (urllib.error.URLError, OSError) as exc:

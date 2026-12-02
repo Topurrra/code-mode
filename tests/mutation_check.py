@@ -16,11 +16,13 @@ The working tree is never modified.
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -126,7 +128,7 @@ MUTANTS = [
     ("call limit: an oversized batch is expanded call by call", "codemode_runtime/engine.py",
      "        if len(calls) > limit:", "        if False:", ["tests/e2e.py", "calls"]),
     ("check: the program is run", "codemode_runtime/sandbox_runner.py",
-     '        if job.get("check"):', "        if False:", ["tests/e2e.py", "calls"]),
+     '        if job.get("check"):', "        if False:", UNIT),
     ("long run: an execution whose process was killed stays running for ever", "codemode_runtime/runtime.py",
      'if view.status != "running" or self.store.holder(exec_id) is not None:', "if True:", ["tests/e2e.py", "long_runs"]),
     ("cancel: a request from another process is ignored", "codemode_runtime/runtime.py",
@@ -291,7 +293,7 @@ MUTANTS += [
     ("http api: a redirect is followed, with the credentials", _API,
      "    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:\n        return None",
      "    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:\n"
-     "        return super().redirect_request(req, fp, code, msg, headers, newurl)", _API_E2E),
+     "        return super().redirect_request(req, fp, code, msg, headers, newurl)", UNIT),
     ("http api: the credentials are sent with the request for the document", _API,
      'request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "codemode-runtime/%s" % __version__})',
      'request = urllib.request.Request(url, headers=dict(self._credentials()[0], Accept="application/json"))', _API_E2E),
@@ -411,34 +413,66 @@ MUTANTS += [
      'not hmac.compare_digest(str(req.get("token", "")), token)', "False", UNIT),
     ("http pool: 3xx redirect is not blocked", "codemode_runtime/connectors/http_pool.py",
      "if error_threshold and resp.status >= error_threshold:", "if False:", UNIT),
+    ("http pool: retries non-idempotent POST on dropped connection", "codemode_runtime/connectors/http_pool.py",
+     "if reused and attempt == 1 and method.upper() in _SAFE_RETRY_METHODS:",
+     "if reused and attempt == 1:", UNIT),
+    ("mcp http: proxy path follows redirects", "codemode_runtime/connectors/mcp_http.py",
+     "response: Any = _NO_REDIRECT_OPENER.open(request, timeout=max(0.1, timeout))",
+     "response: Any = urllib.request.urlopen(request, timeout=max(0.1, timeout))", UNIT),
+    ("daemon: falls back to re-running after request was sent", "codemode_runtime/cli.py",
+     "except (ConnectionRefusedError, FileNotFoundError):\n        return None",
+     "except (ConnectionRefusedError, FileNotFoundError, daemon.DaemonDeliveryError):\n        return None", UNIT),
 ]
+
+
+_IGNORE = shutil.ignore_patterns(
+    ".e2e", ".codemode", "__pycache__", ".git", ".venv*", ".e2e-tools", "build", "*.egg-info", "node_modules"
+)
+
+
+def _run_one(item: tuple) -> tuple:
+    name, rel, old, new, command = item
+    work = Path(tempfile.mkdtemp(prefix="codemode-mutant-"))
+    try:
+        copy = work / "project"
+        shutil.copytree(ROOT, copy, ignore=_IGNORE)
+        target = copy / rel
+        source = target.read_text(encoding="utf-8")
+        if source.count(old) != 1:
+            return name, "[stale ] %s: the text to mutate was found %d times in %s" % (name, source.count(old), rel), True
+        target.write_text(source.replace(old, new), encoding="utf-8")
+        try:
+            code = subprocess.run([sys.executable] + command, cwd=str(copy), capture_output=True, timeout=600).returncode
+        except subprocess.TimeoutExpired:
+            code = 1  # a hang is a detection too: the suite did not pass
+        caught = code != 0
+        return name, "[%s] %s" % ("caught" if caught else "SURVIVED", name), not caught
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _worker_count() -> int:
+    raw = os.environ.get("CODEMODE_MUTATION_JOBS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return min(6, max(1, os.cpu_count() or 4))
 
 
 def main() -> int:
     survivors = []
-    for name, rel, old, new, command in MUTANTS:
-        work = Path(tempfile.mkdtemp(prefix="codemode-mutant-"))
-        try:
-            copy = work / "project"
-            shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(
-                ".e2e", ".codemode", "__pycache__", ".git", ".venv*", ".e2e-tools", "build", "*.egg-info", "node_modules"))
-            target = copy / rel
-            source = target.read_text(encoding="utf-8")
-            if source.count(old) != 1:
-                print("[stale ] %s: the text to mutate was found %d times in %s" % (name, source.count(old), rel))
+    lock = threading.Lock()
+    workers = min(len(MUTANTS) or 1, _worker_count())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run_one, item) for item in MUTANTS]
+        for fut in concurrent.futures.as_completed(futures):
+            name, line, survived = fut.result()
+            with lock:
+                print(line, flush=True)
+            if survived:
                 survivors.append(name)
-                continue
-            target.write_text(source.replace(old, new), encoding="utf-8")
-            try:
-                code = subprocess.run([sys.executable] + command, cwd=str(copy), capture_output=True, timeout=600).returncode
-            except subprocess.TimeoutExpired:
-                code = 1  # a hang is a detection too: the suite did not pass
-            caught = code != 0
-            print("[%s] %s" % ("caught" if caught else "SURVIVED", name))
-            if not caught:
-                survivors.append(name)
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
     print("\n%d of %d planted bugs were caught." % (len(MUTANTS) - len(survivors), len(MUTANTS)))
     return 1 if survivors else 0
 
