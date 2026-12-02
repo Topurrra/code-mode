@@ -1157,6 +1157,136 @@ out = parallel([
         events = trace_file.read_text(encoding="utf-8").splitlines()
         self.assertEqual(events, ["start", "end", "start", "end"], events)
 
+    def test_P31_max_result_chars_zero_unlimited_and_minus_one_cuts_all(self):
+        cfg_zero = config_from_dict({
+            "connectors": {"demo": {"type": "demo"}},
+            "policy": {"default": "allow"},
+            "limits": {"max_result_chars": 0},
+        }, "test")
+        rt_zero = Runtime(cfg_zero, self.home / "z", agent="test")
+        self.addCleanup(rt_zero.close)
+        r_big = rt_zero.execute("'x' * 40000")
+        self.assertEqual(r_big.get("status"), "completed")
+        self.assertFalse(r_big.get("resultTruncated", False))
+        self.assertEqual(len(r_big.get("result", "")), 40000)
+
+        cfg_cut = config_from_dict({
+            "connectors": {"demo": {"type": "demo"}},
+            "policy": {"default": "allow"},
+            "limits": {"max_result_chars": -1},
+        }, "test")
+        rt_cut = Runtime(cfg_cut, self.home / "c", agent="test")
+        self.addCleanup(rt_cut.close)
+        r_small = rt_cut.execute("{'a': 1}")
+        self.assertEqual(r_small.get("status"), "completed")
+        self.assertTrue(r_small.get("resultTruncated"))
+
+    def test_P32_tool_examples_in_describe(self):
+        config = config_from_dict({
+            "connectors": {
+                "ci": {
+                    "type": "commands",
+                    "tools": {
+                        "greet": {
+                            "description": "Say hello.",
+                            "command": [sys.executable, "-c", "print('hi')", "{who}"],
+                            "params": {"who": {"type": "string"}},
+                            "examples": [{"who": "world"}],
+                        }
+                    },
+                }
+            },
+            "policy": {"default": "allow"},
+        }, "test")
+        runtime = Runtime(config, self.home, agent="test")
+        self.addCleanup(runtime.close)
+        full = runtime.describe("ci.greet", compact=False)
+        compact = runtime.describe("ci.greet", compact=True)
+        self.assertEqual(full.get("examples"), [{"who": "world"}])
+        self.assertEqual(compact.get("examples"), [{"who": "world"}])
+
+    def test_P33_programmatic_catalog_query_and_replay(self):
+        config = config_from_dict(DEMO_CONFIG, "test")
+        runtime = Runtime(config, self.home, agent="test")
+        self.addCleanup(runtime.close)
+        res = runtime.execute('''
+all_tools = catalog()
+demo_tools = catalog("demo")
+allowed = [t["path"] for t in demo_tools if t["policy"] == "allow"]
+missing_ok = False
+try:
+    catalog("no_such_ns")
+except ToolError:
+    missing_ok = True
+{"n_all": len(all_tools), "n_demo": len(demo_tools), "allowed": allowed, "missing_ok": missing_ok}
+''')
+        self.assertEqual(res.get("status"), "completed", res)
+        self.assertGreater(res["result"]["n_demo"], 0)
+        self.assertIn("demo.list_notes", res["result"]["allowed"])
+        self.assertNotIn("demo.delete_note", res["result"]["allowed"])
+        self.assertTrue(res["result"]["missing_ok"])
+        self.assertTrue(runtime.verify(res["executionId"])["verified"])
+
+    def test_P34_mcp_expose_direct_honors_policy_and_logs(self):
+        from codemode_runtime.mcp_server import McpServer
+
+        cfg = config_from_dict({
+            "connectors": {"demo": {"type": "demo"}},
+            "policy": {"default": "ask", "allow": ["demo.list_notes"], "deny": ["demo.delete_note"]},
+            "mcp": {"expose_direct": ["demo.list_notes", "demo.delete_note"]},
+        }, "test")
+        runtime = Runtime(cfg, self.home, agent="test")
+        self.addCleanup(runtime.close)
+
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        fin = os.fdopen(in_r, "rb", buffering=0)
+        fout = os.fdopen(out_w, "wb", buffering=0)
+        win = os.fdopen(in_w, "wb", buffering=0)
+        rout = os.fdopen(out_r, "rb")
+
+        server = McpServer(runtime, fin, fout)
+        th = threading.Thread(target=server.serve, daemon=True)
+        th.start()
+
+        def rpc(req_id: int, method: str, params: Any = None) -> dict:
+            msg = {"jsonrpc": "2.0", "id": req_id, "method": method}
+            if params is not None:
+                msg["params"] = params
+            win.write(json.dumps(msg).encode("utf-8") + b"\n")
+            win.flush()
+            return json.loads(rout.readline().decode("utf-8"))
+
+        try:
+            listed = rpc(1, "tools/list")["result"]["tools"]
+            names = [t["name"] for t in listed]
+            self.assertEqual(names[0], "execute")
+            self.assertIn("demo__list_notes", names)
+            self.assertIn("demo__delete_note", names)
+            self.assertNotIn("approve", names)
+
+            ok_resp = rpc(2, "tools/call", {"name": "demo__list_notes", "arguments": {}})["result"]
+            self.assertFalse(ok_resp["isError"], ok_resp)
+            self.assertEqual(len(ok_resp["structuredContent"]["result"]), 10)
+
+            deny_resp = rpc(3, "tools/call", {"name": "demo__delete_note", "arguments": {"id": "1"}})["result"]
+            self.assertTrue(deny_resp["isError"], deny_resp)
+            self.assertIn("denied", json.dumps(deny_resp))
+
+            bad_resp = rpc(4, "tools/call", {"name": "approve", "arguments": {}})
+            self.assertIn("error", bad_resp)
+        finally:
+            try:
+                win.close()
+            except OSError:
+                pass
+            th.join(timeout=5.0)
+            for stream in (fin, fout, rout):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

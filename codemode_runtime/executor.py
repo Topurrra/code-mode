@@ -197,6 +197,7 @@ class SubprocessExecutor:
         self._lock = threading.Lock()
         self._standby: Optional[SandboxProcess] = None
         self._warming = False
+        self._warm_thread: Optional[threading.Thread] = None
         self._closed = False
 
     def set_warm_pool(self, enabled: bool) -> None:
@@ -212,7 +213,9 @@ class SubprocessExecutor:
         if not self._warm_pool or self._closed or self._warming or self._standby is not None:
             return
         self._warming = True
-        threading.Thread(target=self._warm_one, daemon=True).start()
+        thread = threading.Thread(target=self._warm_one, daemon=True)
+        self._warm_thread = thread
+        thread.start()
 
     def _warm_one(self) -> None:
         proc: Optional[SandboxProcess] = None
@@ -268,8 +271,11 @@ class SubprocessExecutor:
         with self._lock:
             self._closed = True
             proc, self._standby = self._standby, None
+            warm_thread, self._warm_thread = self._warm_thread, None
         if proc is not None:
             proc.kill()
+        if warm_thread is not None and warm_thread is not threading.current_thread():
+            warm_thread.join(timeout=2.0)
 
     def argv(self) -> List[str]:
         if self._command is None:

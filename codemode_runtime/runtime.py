@@ -665,7 +665,7 @@ class Runtime:
         if full:
             out["value"] = value
             return out
-        shown, truncated, total = budget_result(value, int(self.limits["max_result_chars"]))
+        shown, truncated, total = _apply_result_budget(value, int(self.limits["max_result_chars"]))
         out["value"] = shown
         if truncated:
             out["valueTruncated"] = True
@@ -919,7 +919,7 @@ class Runtime:
             elif full:
                 payload["result"] = result
             else:
-                shown, truncated, total = budget_result(result, budget)
+                shown, truncated, total = _apply_result_budget(result, budget)
                 payload["result"] = shown
                 if truncated:
                     payload["resultTruncated"] = True
@@ -928,7 +928,7 @@ class Runtime:
                     payload["hint"] = (
                         "The result was cut to %d chars; the whole value is kept. Read a part of it with: %s    "
                         "Next time return less: filter, slice or aggregate in the program."
-                        % (budget, self._fetch_command(view.id, "result.KEY"))
+                        % (max(0, budget), self._fetch_command(view.id, "result.KEY"))
                     )
             if end.get("result_repr"):
                 payload["resultIsRepr"] = True
@@ -1049,6 +1049,15 @@ class Runtime:
         if truncated:
             item["argsTruncated"] = True
         return item
+
+
+def _apply_result_budget(value: Any, budget: int) -> Tuple[Any, bool, int]:
+    """0 means no limit; negative (-1) means cut everything (budget 0)."""
+    if budget == 0:
+        return value, False, 0
+    if budget < 0:
+        return budget_result(value, 0)
+    return budget_result(value, budget)
 
 
 def _typed_text(args_text: Any, args: Dict[str, Any]) -> Dict[str, Any]:

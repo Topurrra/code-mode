@@ -42,7 +42,7 @@ from ..procutil import child_options, contain, kill_tree, release
 from . import CallContext, Connector
 from .mcp_stdio import check_inherit_env, host_env, resolve_env
 
-TOOL_KEYS = {"description", "command", "params", "env", "allow_env", "timeout_s", "cwd", "ok_exit_codes", "serial"}
+TOOL_KEYS = {"description", "command", "params", "env", "allow_env", "timeout_s", "cwd", "ok_exit_codes", "serial", "examples"}
 PARAM_KEYS = {"type", "description", "default", "enum", "items"}
 PARAM_TYPES = ("string", "integer", "number", "boolean", "array")
 _ITEM_TYPES = ("string", "integer", "number")
@@ -164,6 +164,15 @@ def validate_spec(name: str, spec: Dict[str, Any]) -> None:
             raise _fail(at + ".cwd", "must be a string")
         if "serial" in raw and not isinstance(raw["serial"], bool):
             raise _fail(at + ".serial", "must be true or false")
+        if "examples" in raw:
+            examples = raw["examples"]
+            if not isinstance(examples, list) or not examples or not all(isinstance(ex, dict) for ex in examples):
+                raise _fail(at + ".examples", "must be a non-empty list of argument objects")
+            for idx, ex in enumerate(examples):
+                try:
+                    check_args("%s.examples[%d]" % (at, idx), raw, ex)
+                except ToolFailure as exc:
+                    raise _fail(at + ".examples", exc.message, exc.hint)
 
 
 def _required(params: Dict[str, Any], name: str, command: List[Any]) -> bool:
@@ -355,12 +364,15 @@ class CommandsConnector(Connector):
                     "description": "Environment variables for this run. Allowed names: %s." % ", ".join(tool["allow_env"]),
                 }
             shown = " ".join(part if isinstance(part, str) else "[%s]" % " ".join(part["then"]) for part in tool["command"])
-            out.append({
+            entry_out: Dict[str, Any] = {
                 "name": tool_name,
                 "description": ("%s Runs: %s" % (tool.get("description", "").strip(), shown)).strip(),
                 "inputSchema": {"type": "object", "properties": properties, "required": required_params(tool), "additionalProperties": False},
                 "outputSchema": RESULT_SCHEMA,
-            })
+            }
+            if tool.get("examples"):
+                entry_out["examples"] = [dict(ex) for ex in tool["examples"]]
+            out.append(entry_out)
         return out
 
     def _folder(self, tool: Dict[str, Any]) -> Optional[str]:

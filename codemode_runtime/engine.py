@@ -196,6 +196,7 @@ class Pass:
             "call": self._on_call,
             "search": self._on_search,
             "describe": self._on_describe,
+            "catalog": self._on_catalog,
             "snippet": self._on_snippet,
             "step": self._on_step,
             "step_set": self._on_step_set,
@@ -525,6 +526,12 @@ class Pass:
         target = str(frame.get("target", ""))
         args = {"compact": True} if compact else None
         return self._simple("describe", target, args, lambda: self.catalog.describe(target, compact=compact))
+
+    def _on_catalog(self, frame: Dict[str, Any]) -> Dict[str, Any]:
+        ns = frame.get("namespace")
+        ns_str = str(ns) if ns is not None else None
+        args = {"namespace": ns_str} if ns_str is not None else None
+        return self._simple("catalog", ns_str or "*", args, lambda: self.catalog.list_entries(ns_str))
 
     def _on_snippet(self, frame: Dict[str, Any]) -> Dict[str, Any]:
         name = str(frame.get("name", ""))

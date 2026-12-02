@@ -24,7 +24,8 @@ import json
 import queue
 import sys
 import threading
-from typing import Any, BinaryIO, Dict, Optional
+from fnmatch import fnmatchcase
+from typing import Any, BinaryIO, Dict, List, Optional
 
 from . import __version__
 from .errors import CodemodeError
@@ -146,20 +147,33 @@ class McpServer:
             elif method == "ping":
                 self._result(request_id, {})
             elif method == "tools/list":
+                if self._runtime.config.mcp_expose_direct:
+                    self._result(request_id, {"tools": self._tools_with_direct()})
+                    return
                 self._result(request_id, {"tools": [{
                     "name": "execute",
                     "description": self._runtime.tool_description(),
                     "inputSchema": _INPUT_SCHEMA,
                 }]})
             elif method == "tools/call":
-                if params.get("name") != "execute":
-                    self._error(request_id, -32602, "unknown tool %r; the only tool is 'execute'" % (params.get("name"),))
+                tool_name = params.get("name")
+                direct = None if tool_name == "execute" else self._direct_map().get(str(tool_name or ""))
+                if tool_name != "execute" and direct is None:
+                    self._error(
+                        request_id,
+                        -32602,
+                        "unknown tool %r; the only tool is 'execute'" % (tool_name,)
+                        if not self._runtime.config.mcp_expose_direct
+                        else "unknown tool %r" % (tool_name,),
+                    )
                     return
                 # On its own thread: a program may run for minutes, and the
                 # client must still get answers to ping, to a question about
                 # another execution, and to a cancellation.
                 cancel = threading.Event()
-                worker = threading.Thread(target=self._call, args=(request_id, params, cancel), daemon=True)
+                target_fn = self._call if direct is None else self._call_direct
+                worker_args = (request_id, params, cancel) if direct is None else (request_id, direct, params, cancel)
+                worker = threading.Thread(target=target_fn, args=worker_args, daemon=True)
                 with self._state_lock:
                     self._cancels[request_id] = cancel
                     self._workers[request_id] = worker
@@ -193,6 +207,40 @@ class McpServer:
             "structuredContent": payload,
             "isError": payload.get("status") in ("error", "rejected"),
         })
+
+    def _tools_with_direct(self) -> List[Dict[str, Any]]:
+        tools_list: List[Dict[str, Any]] = [{
+            "name": "execute",
+            "description": self._runtime.tool_description(),
+            "inputSchema": _INPUT_SCHEMA,
+        }]
+        for mcp_name, entry in self._direct_map().items():
+            tools_list.append({
+                "name": mcp_name,
+                "description": ("[direct %s] %s" % (entry.path, entry.description)).strip(),
+                "inputSchema": entry.input_schema if isinstance(entry.input_schema, dict) else {"type": "object"},
+            })
+        return tools_list
+
+    def _direct_map(self) -> Dict[str, Any]:
+        patterns = self._runtime.config.mcp_expose_direct
+        if not patterns:
+            return {}
+        out: Dict[str, Any] = {}
+        for entry in self._runtime.catalog.iter_entries():
+            if any(fnmatchcase(entry.path, pat) or fnmatchcase(entry.original_path, pat) for pat in patterns):
+                mcp_name = entry.path.replace(".", "__")
+                if mcp_name not in ("execute", "approve") and mcp_name not in out:
+                    out[mcp_name] = entry
+        return out
+
+    def _call_direct(self, request_id: Any, entry: Any, params: Dict[str, Any], cancel: threading.Event) -> None:
+        raw_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        exec_params = {
+            "arguments": {"code": "call(%r, args)" % entry.path, "args": raw_args},
+            "_meta": params.get("_meta"),
+        }
+        self._call(request_id, exec_params, cancel)
 
     def _execute(self, args: Dict[str, Any], cancel: threading.Event, token: Any) -> Dict[str, Any]:
         runtime = self._runtime

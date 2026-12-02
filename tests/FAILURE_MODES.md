@@ -822,3 +822,15 @@ Each item has an ID that the tests quote.
 - **P30** `"serial": true` on a `commands` tool must serialize calls to that
   tool within `parallel()` without blocking unrelated tools on the same
   connector, and grandchild process output must still be captured cleanly.
+- **P31** `limits.max_result_chars` must treat `0` as unlimited (never cutting
+  results) and `-1` as cut everything (budget `0`), while rejecting `< -1`.
+- **P32** Tool `examples` (and `input_examples`) on `commands` and catalog entries
+  must be validated at config load and surfaced by `describe()` (both full and
+  compact).
+- **P33** `catalog(namespace=None)` in the sandbox must return compact metadata
+  for programmatic filtering, raise `UnknownTool` for bad namespaces, and
+  replay deterministically under `verify()`.
+- **P34** `mcp.expose_direct` must expose matching tools directly alongside
+  `execute` on `McpServer` (without exposing `approve`), route every direct call
+  through the same policy gateway and execution log, and still enforce
+  `deny`/`ask` rules.

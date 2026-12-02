@@ -661,6 +661,14 @@ def describe(target, compact=None):
     return _Info(_channel.request(frame)["value"])
 
 
+def catalog(namespace=None):
+    """Return compact metadata for all tools (or one namespace) so programs can filter them in Python."""
+    frame = {"op": "catalog"}
+    if namespace is not None:
+        frame["namespace"] = str(namespace)
+    return _channel.request(frame)["value"]
+
+
 def step(name, fn):
     """Record the value of ``fn()`` under ``name``.
 
@@ -1440,6 +1448,7 @@ def _main():
         "repeat": repeat,
         "search": search,
         "describe": describe,
+        "catalog": catalog,
         "step": step,
         "run": run,
         "grep": grep,

@@ -426,6 +426,17 @@ MUTANTS += [
      "        if isinstance(items, dict):", "        if False:", UNIT),
     ("commands: per-tool serial flag is ignored", "codemode_runtime/runtime.py",
      'if tool_spec.get("serial") is True and tool_name not in names:', "if False:", UNIT),
+    ("limits: max_result_chars 0 still cuts results", "codemode_runtime/runtime.py",
+     "    if budget == 0:\n        return value, False, 0",
+     "    if False:\n        return value, False, 0", UNIT),
+    ("commands: invalid tool examples pass config validation", "codemode_runtime/connectors/commands.py",
+     '        if "examples" in raw:', "        if False:", UNIT),
+    ("catalog: programmatic catalog() returns empty", "codemode_runtime/catalog.py",
+     "        for entry in self.iter_entries(namespace)[:1000]:",
+     "        for entry in []:", UNIT),
+    ("mcp direct: direct tool skips policy enforcement", "codemode_runtime/mcp_server.py",
+     '            "arguments": {"code": "call(%r, args)" % entry.path, "args": raw_args},',
+     '            "arguments": {"code": "1", "args": raw_args},', UNIT),
 ]
 
 

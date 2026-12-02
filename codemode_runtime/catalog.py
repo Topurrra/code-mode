@@ -82,6 +82,7 @@ class ToolEntry:
     description: str
     input_schema: Any
     output_schema: Any
+    examples: Tuple[Dict[str, Any], ...] = ()
 
     @property
     def path(self) -> str:
@@ -411,6 +412,8 @@ class Catalog:
         names = assign_names(t["name"] for t in tools)
         entries = {}
         for tool in tools:
+            raw_examples = tool.get("examples") or tool.get("input_examples") or []
+            clean_examples = tuple(dict(ex) for ex in raw_examples if isinstance(ex, dict))[:5]
             entry = ToolEntry(
                 connector=name,
                 name=names[tool["name"]],
@@ -418,6 +421,7 @@ class Catalog:
                 description=str(tool.get("description") or ""),
                 input_schema=tool.get("inputSchema"),
                 output_schema=tool.get("outputSchema"),
+                examples=clean_examples,
             )
             entries[entry.name] = entry
         self._entries[name] = entries
@@ -727,6 +731,38 @@ class Catalog:
                     )
         if entry.original != entry.name:
             out["originalName"] = entry.original
+        if entry.examples:
+            out["examples"] = [dict(ex) for ex in entry.examples[:3]]
+        return out
+
+    def iter_entries(self, namespace: Optional[str] = None) -> List[ToolEntry]:
+        if namespace is None:
+            return self._all()
+        if namespace not in self._connectors:
+            raise ToolFailure(
+                "UnknownTool",
+                "no namespace %r. Namespaces: %s. Use search() to find tools."
+                % (namespace, ", ".join(sorted(self._connectors)) or "(none)"),
+                self._no_config_hint,
+            )
+        return list(self._load(namespace).values())
+
+    def list_entries(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Compact metadata for every tool (or one namespace) for programmatic filtering."""
+        out: List[Dict[str, Any]] = []
+        for entry in self.iter_entries(namespace)[:1000]:
+            schema = entry.input_schema if isinstance(entry.input_schema, dict) else {}
+            props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+            req = schema.get("required") if isinstance(schema.get("required"), list) else []
+            out.append({
+                "path": entry.path,
+                "connector": entry.connector,
+                "name": entry.name,
+                "policy": self._policy.decide(entry.path, None, entry.original_path).action,
+                "params": [str(k) for k in props],
+                "required": [str(k) for k in req],
+                "description": _summary(entry.description),
+            })
         return out
 
     def describe_many(self, targets: List[str], compact: bool = True) -> Dict[str, Any]:

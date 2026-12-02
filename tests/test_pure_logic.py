@@ -927,6 +927,44 @@ class CommandTools(unittest.TestCase):
         listed = CommandsConnector("ci", valid, _Path(".")).list_tools()
         self.assertEqual(listed[0]["inputSchema"]["properties"]["ids"]["items"], {"type": "integer", "enum": [1, 2, 3]})
 
+    def test_P31_P32_P34_config_limits_examples_and_mcp_direct(self):
+        cfg0 = config_from_dict({"connectors": {"demo": {"type": "demo"}}, "limits": {"max_result_chars": 0}}, "test")
+        self.assertEqual(cfg0.limits["max_result_chars"], 0)
+        cfg_cut = config_from_dict({"connectors": {"demo": {"type": "demo"}}, "limits": {"max_result_chars": -1}}, "test")
+        self.assertEqual(cfg_cut.limits["max_result_chars"], -1)
+        with self.assertRaises(ConfigError):
+            config_from_dict({"connectors": {"demo": {"type": "demo"}}, "limits": {"max_result_chars": -2}}, "test")
+
+        # Tool examples validated at config load and preserved in list_tools().
+        from pathlib import Path as _Path
+        from codemode_runtime.connectors.commands import CommandsConnector
+        ex_spec = {
+            "type": "commands",
+            "tools": {
+                "build": {
+                    "command": ["cmake", "--preset", "{preset}"],
+                    "params": {"preset": {"type": "string"}},
+                    "examples": [{"preset": "release"}],
+                }
+            },
+        }
+        validate_spec("ci", ex_spec)
+        self.assertEqual(CommandsConnector("ci", ex_spec, _Path(".")).list_tools()[0]["examples"], [{"preset": "release"}])
+        for bad_ex in (
+            self.spec(examples=[]),
+            self.spec(examples=["not-a-dict"]),
+            self.spec(command=["p", "{a}"], params={"a": {"type": "integer"}}, examples=[{"a": "not-an-int"}]),
+        ):
+            with self.assertRaises(ConfigError):
+                validate_spec("ci", bad_ex)
+
+        # mcp.expose_direct config validation.
+        cfg_mcp = config_from_dict({"connectors": {"demo": {"type": "demo"}}, "mcp": {"expose_direct": ["demo.list_*"]}}, "test")
+        self.assertEqual(cfg_mcp.mcp_expose_direct, ["demo.list_*"])
+        for bad_mcp in ("yes", {"bad": []}, {"expose_direct": [123]}, {"expose_direct": ["approve"]}, {"expose_direct": ["execute"]}):
+            with self.assertRaises(ConfigError):
+                config_from_dict({"connectors": {"demo": {"type": "demo"}}, "mcp": bad_mcp}, "test")
+
 
 class HttpApiTools(unittest.TestCase):
     BASE = "https://api.example.com/v1"
