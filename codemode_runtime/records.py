@@ -18,10 +18,11 @@ import calendar
 import json
 import os
 import secrets
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Set
+from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Set
 
 from . import launcher
 from .errors import BusyError, CodemodeError, NotFoundError
@@ -60,7 +61,7 @@ class ExecutionView:
     """What a log means right now."""
 
     def __init__(self, entries: List[Dict[str, Any]]) -> None:
-        self.entries = entries
+        self.entries: List[Dict[str, Any]] = []
         self.start: Dict[str, Any] = {}
         self.calls: Dict[int, Dict[str, Any]] = {}
         self.approved: Set[int] = set()
@@ -75,46 +76,53 @@ class ExecutionView:
         self.live_logs: List[str] = []  # output persisted while the pass runs
         self.progress: Dict[int, str] = {}  # seq -> the last progress text of that call
         self.pass_pid: Optional[int] = None
-        last_pass_status = None
+        self._last_pass_status: Optional[str] = None
+        self.status = "running"
         for entry in entries:
-            kind = entry.get("type")
-            if kind == "start":
-                self.start = entry
-            elif kind == "log":
-                self.live_logs.append(str(entry.get("text", "")))
-            elif kind == "progress":
-                self.progress[int(entry.get("seq", 0))] = str(entry.get("text", ""))
-            elif kind == "call":
-                self.calls[int(entry["seq"])] = entry
-            elif kind == "approval":
-                self.approved.update(int(s) for s in entry.get("seqs", []))
-                self.policy_changed = self.policy_changed or bool(entry.get("policy_changed"))
-                if isinstance(entry.get("standing"), list) and entry["standing"]:
-                    self.standing.append({"tools": [str(tool) for tool in entry["standing"]], "by": entry.get("by"), "ts": entry.get("ts"), "seqs": set()})
-                elif entry.get("via") == "standing":
-                    # A call that was let through under one of them. A set:
-                    # a call in a batch that paused is let through again on
-                    # the next pass, and is still one call.
-                    for grant in reversed(self.standing):
-                        if grant["ts"] == entry.get("granted"):
-                            grant["seqs"].update(int(s) for s in entry.get("seqs", []))
-                            break
-            elif kind == "pass_start":
-                self.passes += 1
-                self.pass_pid = entry.get("pid")
-                self.live_logs = []  # each pass runs the program from the top
-                last_pass_status = None
-            elif kind == "pass_end":
-                last_pass_status = entry.get("status")
-                if last_pass_status == "paused":
-                    self.paused_at = entry.get("ts")
-            elif kind == "end":
-                self.end = entry
-            elif kind == "verify":
-                self.verify = entry
+            self.apply(entry)
+
+    def apply(self, entry: Dict[str, Any]) -> None:
+        """Apply one log entry in-memory, keeping this view identical to a
+        fresh read from disk."""
+        self.entries.append(entry)
+        kind = entry.get("type")
+        if kind == "start":
+            self.start = entry
+        elif kind == "log":
+            self.live_logs.append(str(entry.get("text", "")))
+        elif kind == "progress":
+            self.progress[int(entry.get("seq", 0))] = str(entry.get("text", ""))
+        elif kind == "call":
+            self.calls[int(entry["seq"])] = entry
+        elif kind == "approval":
+            self.approved.update(int(s) for s in entry.get("seqs", []))
+            self.policy_changed = self.policy_changed or bool(entry.get("policy_changed"))
+            if isinstance(entry.get("standing"), list) and entry["standing"]:
+                self.standing.append({"tools": [str(tool) for tool in entry["standing"]], "by": entry.get("by"), "ts": entry.get("ts"), "seqs": set()})
+            elif entry.get("via") == "standing":
+                # A call that was let through under one of them. A set:
+                # a call in a batch that paused is let through again on
+                # the next pass, and is still one call.
+                for grant in reversed(self.standing):
+                    if grant["ts"] == entry.get("granted"):
+                        grant["seqs"].update(int(s) for s in entry.get("seqs", []))
+                        break
+        elif kind == "pass_start":
+            self.passes += 1
+            self.pass_pid = entry.get("pid")
+            self.live_logs = []  # each pass runs the program from the top
+            self._last_pass_status = None
+        elif kind == "pass_end":
+            self._last_pass_status = entry.get("status")
+            if self._last_pass_status == "paused":
+                self.paused_at = entry.get("ts")
+        elif kind == "end":
+            self.end = entry
+        elif kind == "verify":
+            self.verify = entry
         if self.end is not None:
             self.status = self.end.get("status", "error")
-        elif last_pass_status == "paused":
+        elif self._last_pass_status == "paused":
             self.status = "paused"
         else:
             self.status = "running"
@@ -179,6 +187,8 @@ class ExecutionView:
 class ExecutionStore:
     def __init__(self, home: Path) -> None:
         self._dir = Path(home) / "executions"
+        self._writers_lock = threading.Lock()
+        self._writers: Dict[str, BinaryIO] = {}
 
     def _path(self, exec_id: str) -> Path:
         return self._dir / (exec_id + ".jsonl")
@@ -194,11 +204,38 @@ class ExecutionStore:
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now // 1_000_000_000))
         return "ex_%s%06d_%s" % (stamp, (now % 1_000_000_000) // 1000, secrets.token_hex(2))
 
-    def append(self, exec_id: str, entry: Dict[str, Any]) -> None:
+    @contextmanager
+    def writer(self, exec_id: str) -> Iterator[None]:
+        """Keep the execution log open for appending during one pass,
+        flushing every entry so crash consistency stays intact without
+        repeating open/close per call."""
         self._dir.mkdir(parents=True, exist_ok=True)
+        handle = open(self._path(exec_id), "ab")
+        with self._writers_lock:
+            self._writers[exec_id] = handle
+        try:
+            yield
+        finally:
+            with self._writers_lock:
+                self._writers.pop(exec_id, None)
+            try:
+                handle.flush()
+            finally:
+                handle.close()
+
+    def append(self, exec_id: str, entry: Dict[str, Any]) -> Dict[str, Any]:
         entry = dict(entry, ts=time.strftime(_TS_FORMAT, time.gmtime()))
+        line = dumps_line(entry)
+        with self._writers_lock:
+            handle = self._writers.get(exec_id)
+            if handle is not None:
+                handle.write(line)
+                handle.flush()
+                return entry
+        self._dir.mkdir(parents=True, exist_ok=True)
         with open(self._path(exec_id), "ab") as handle:
-            handle.write(dumps_line(entry))
+            handle.write(line)
+        return entry
 
     def save_blob(self, exec_id: str, seq: int, value: Any) -> Optional[str]:
         """Keep a tool result that is too large for the log, so that the work

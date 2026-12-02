@@ -57,6 +57,7 @@ from ..errors import ConfigError, ToolFailure
 from ..jsonutil import canonical, sha256_hex
 from ..textio import decode_text
 from . import CallContext, Connector
+from .http_pool import HttpConnectionPool
 from .mcp_stdio import resolve_env
 
 METHODS = ("get", "put", "post", "delete", "patch")
@@ -624,6 +625,7 @@ class OpenApiConnector(Connector):
         self._query: Dict[str, str] = {}
         self._secrets: List[str] = []
         self._opener = urllib.request.build_opener(_NoRedirect)
+        self._pool = HttpConnectionPool()
 
     # -- the document -------------------------------------------------------
 
@@ -769,8 +771,12 @@ class OpenApiConnector(Connector):
     def _send(self, route: str, method: str, url: str, base: str, headers: Dict[str, str], data: Optional[bytes], timeout: float) -> Any:
         wrote = method != "GET"
         deadline = time.monotonic() + timeout
+        scheme = urllib.parse.urlsplit(url).scheme.lower()
         try:
-            response = self._opener.open(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=max(0.1, timeout))
+            if self._pool.should_bypass(scheme):
+                response: Any = self._opener.open(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=max(0.1, timeout))
+            else:
+                response = self._pool.open(method, url, headers, data, timeout, error_threshold=300, error_read_bytes=_ERROR_BODY_BYTES)
         except urllib.error.HTTPError as exc:
             raise self._refused(route, exc, wrote)
         except ValueError as exc:  # a header value the connection will not carry
@@ -841,3 +847,4 @@ class OpenApiConnector(Connector):
             self._document = None
             self._operations = {}
             self._plans = {}
+        self._pool.close()

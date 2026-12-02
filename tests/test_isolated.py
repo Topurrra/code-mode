@@ -749,5 +749,100 @@ except ToolError as error:
         self.assertEqual(later.get("result"), {"seconds": 0.1, "beside": 0}, later)
 
 
+class WarmPoolAndLazyStateAndDaemon(Temp):
+    """P20, P22, P23, P24: warm sandbox pool, lazy state replay, batch describe, daemon."""
+
+    def test_P20_warm_sandbox_pool_isolates_and_cleans_up(self):
+        config = config_from_dict({"connectors": {"demo": {"type": "demo"}}, "policy": {"default": "allow"}}, "test")
+        runtime = Runtime(config, self.home, agent="test")
+        runtime.executor.set_warm_pool(True)
+        self.addCleanup(runtime.close)
+        # Wait briefly for background warmup so the next call hits the standby.
+        deadline = time.monotonic() + 5.0
+        while runtime.executor._standby is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        r1 = runtime.execute("secret_x = 99; secret_x")
+        self.assertEqual(r1.get("result"), 99)
+        deadline = time.monotonic() + 5.0
+        while runtime.executor._standby is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        r2 = runtime.execute("'secret_x' in globals()")
+        self.assertIs(r2.get("result"), False)
+        runtime.close()
+        self.assertIsNone(runtime.executor._standby)
+
+    def test_P22_lazy_large_state_preserves_untouched_and_replays(self):
+        config = config_from_dict({"connectors": {"demo": {"type": "demo"}}, "policy": {"default": "allow"}}, "test")
+        runtime = Runtime(config, self.home, agent="test")
+        self.addCleanup(runtime.close)
+        big = "z" * 12000
+        r1 = runtime.execute('state["big"] = args["big"]; state["small"] = 1; "ok"', args={"big": big})
+        self.assertEqual(r1.get("status"), "completed")
+
+        # Run a program that does NOT read state["big"], only checks membership and modifies small.
+        r2 = runtime.execute('has = ("big" in state); state["small"] = 2; [has, len(state)]')
+        self.assertEqual(r2.get("result"), [True, 2])
+        entries2 = runtime.store.read(r2["executionId"])
+        self.assertFalse(any(e.get("kind") == "state_get" for e in entries2))
+        self.assertTrue(runtime.verify(r2["executionId"])["verified"])
+
+        # Run a program that DOES read state["big"], then verify deterministic replay.
+        r3 = runtime.execute('len(state["big"]) + state["small"]')
+        self.assertEqual(r3.get("result"), 12002)
+        entries3 = runtime.store.read(r3["executionId"])
+        self.assertTrue(any(e.get("kind") == "state_get" and e.get("name") == "big" for e in entries3))
+        self.assertTrue(runtime.verify(r3["executionId"])["verified"])
+
+    def test_P23_batch_describe_and_search_describe_replay(self):
+        config = config_from_dict({"connectors": {"demo": {"type": "demo"}}, "policy": {"default": "allow"}}, "test")
+        runtime = Runtime(config, self.home, agent="test")
+        self.addCleanup(runtime.close)
+        r = runtime.execute('''
+hits = search("note", describe=True, limit=2)
+many = describe(["demo.list_notes", "demo.read_note", "demo.nope"])
+[len(hits), "params" in many["demo.read_note"], "inputSchema" not in many["demo.read_note"], "error" in many["demo.nope"]]
+''')
+        self.assertEqual(r.get("status"), "completed", r)
+        self.assertEqual(r.get("result"), [2, True, True, True])
+        self.assertTrue(runtime.verify(r["executionId"])["verified"])
+
+    def test_P24_local_daemon_lifecycle_and_auth(self):
+        from codemode_runtime import daemon
+
+        config = config_from_dict({"connectors": {"demo": {"type": "demo"}}, "policy": {"default": "allow"}}, "test")
+        runtime = Runtime(config, self.home, agent="test")
+        t = threading.Thread(target=daemon.serve_daemon, args=(runtime, 10.0), daemon=True)
+        t.start()
+        self.addCleanup(lambda: daemon.daemon_stop(self.home))
+
+        deadline = time.monotonic() + 5.0
+        st = {"running": False}
+        while time.monotonic() < deadline:
+            st = daemon.daemon_status(self.home)
+            if st.get("running"):
+                break
+            time.sleep(0.02)
+        self.assertTrue(st.get("running"))
+
+        res = daemon.daemon_request(self.home, {"op": "run", "code": "len(tools.demo.list_notes())"})
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res["payload"]["result"], 10)
+
+        # Bad token must be rejected.
+        info = daemon.read_info(self.home)
+        assert info is not None
+        import socket as _sock
+        with _sock.create_connection(("127.0.0.1", int(info["port"])), timeout=2.0) as s:
+            s.sendall(b'{"token":"wrong","op":"ping"}\n')
+            bad = json.loads(s.recv(4096).decode("utf-8"))
+        self.assertFalse(bad.get("ok"))
+        self.assertEqual(bad["error"]["type"], "Unauthorized")
+
+        stopped = daemon.daemon_stop(self.home)
+        self.assertTrue(stopped.get("stopped"))
+        t.join(timeout=5.0)
+        self.assertFalse(daemon.info_path(self.home).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

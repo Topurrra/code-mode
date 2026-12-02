@@ -32,6 +32,7 @@ import urllib.request
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ..errors import ToolFailure
+from .http_pool import HttpConnectionPool
 from .mcp_common import MAX_MESSAGE_BYTES, Mailbox, McpConnector, Progress
 from .mcp_stdio import resolve_env
 
@@ -123,6 +124,7 @@ class McpHttpConnector(_HttpBase):
         super().__init__(name, spec, startup_timeout_s)
         self._session: Optional[str] = None
         self._ready = False
+        self._pool = HttpConnectionPool()
 
     def _ensure(self) -> None:
         with self._state_lock:
@@ -152,10 +154,14 @@ class McpHttpConnector(_HttpBase):
 
     def _post(self, message: Dict[str, Any], timeout: float) -> Any:
         initializing = message.get("method") == "initialize"
-        request = urllib.request.Request(
-            self._url, data=json.dumps(message).encode("utf-8"), headers=self._headers(initializing), method="POST"
-        )
-        response = urllib.request.urlopen(request, timeout=max(0.1, timeout))
+        data = json.dumps(message).encode("utf-8")
+        headers = self._headers(initializing)
+        scheme = urllib.parse.urlsplit(self._url).scheme.lower()
+        if self._pool.should_bypass(scheme):
+            request = urllib.request.Request(self._url, data=data, headers=headers, method="POST")
+            response: Any = urllib.request.urlopen(request, timeout=max(0.1, timeout))
+        else:
+            response = self._pool.open("POST", self._url, headers, data, timeout, error_threshold=400)
         if initializing and response.headers.get("Mcp-Session-Id"):
             self._session = response.headers.get("Mcp-Session-Id")
         return response
@@ -266,14 +272,20 @@ class McpHttpConnector(_HttpBase):
 
     def close(self) -> None:
         session, self._session, self._ready = self._session, None, False
-        if not session:
-            return
-        try:  # ending the session is a courtesy the spec asks for; the server may refuse it
-            headers = self._base_headers()
-            headers["Mcp-Session-Id"] = session
-            urllib.request.urlopen(urllib.request.Request(self._url, headers=headers, method="DELETE"), timeout=3).close()
-        except Exception:
-            pass
+        try:
+            if session:
+                try:  # ending the session is a courtesy the spec asks for; the server may refuse it
+                    headers = self._base_headers()
+                    headers["Mcp-Session-Id"] = session
+                    scheme = urllib.parse.urlsplit(self._url).scheme.lower()
+                    if self._pool.should_bypass(scheme):
+                        urllib.request.urlopen(urllib.request.Request(self._url, headers=headers, method="DELETE"), timeout=3).close()
+                    else:
+                        self._pool.open("DELETE", self._url, headers, None, 3.0, error_threshold=400).close()
+                except Exception:
+                    pass
+        finally:
+            self._pool.close()
 
 
 class McpSseConnector(_HttpBase):

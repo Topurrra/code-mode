@@ -38,31 +38,16 @@ _PROGRESS_EVERY_S = 5.0
 _INPUT_SCHEMA = {
     "type": "object",
     "properties": {
-        "code": {"type": "string", "description": "The Python program to run."},
-        "executionId": {
-            "type": "string",
-            "description": "Instead of code: return the current outcome of this earlier execution.",
-        },
-        "session": {
-            "type": "string",
-            "description": "Which state dict the program sees. Defaults to 'default'.",
-        },
-        "args": {"type": "object", "description": "With code: arguments for the program, read there as args[name]."},
-        "background": {
-            "type": "boolean",
-            "description": "With code: return the executionId at once and keep the program running. Ask about it with executionId.",
-        },
-        "reuse": {
-            "type": "string",
-            "description": "With code: an earlier executionId. Steps that match that execution are taken from its log and not run again.",
-        },
-        "check": {"type": "boolean", "description": "With code: do not run; compile the program and look up the tools it names."},
-        "wait": {"type": "number", "description": "With executionId: wait up to this many seconds for it to stop running."},
-        "select": {
-            "type": "string",
-            "description": "With executionId: return one part only, by dotted path: result.rows.0, variables.NAME, logs.",
-        },
-        "cancel": {"type": "boolean", "description": "With executionId: stop the execution. Calls that already ran stay applied."},
+        "code": {"type": "string", "description": "Python program to run."},
+        "executionId": {"type": "string", "description": "Fetch status/result of an earlier execution instead of code."},
+        "session": {"type": "string", "description": "State dict namespace (default 'default')."},
+        "args": {"type": "object", "description": "Inputs read in code as args[name]."},
+        "background": {"type": "boolean", "description": "With code: return executionId immediately and run async."},
+        "reuse": {"type": "string", "description": "With code: reuse matching steps from an earlier executionId."},
+        "check": {"type": "boolean", "description": "With code: compile and verify tool names without running."},
+        "wait": {"type": "number", "description": "With executionId: wait up to N seconds for completion."},
+        "select": {"type": "string", "description": "With executionId: return dotted path only (e.g. result.rows.0, variables.X, logs)."},
+        "cancel": {"type": "boolean", "description": "With executionId: stop execution (applied calls stay)."},
     },
     "additionalProperties": False,
 }
@@ -79,6 +64,8 @@ class McpServer:
         self._workers: Dict[Any, threading.Thread] = {}  # request id -> the thread running it
         self._state_lock = threading.Lock()
         runtime.surface = "mcp"  # hints then name the tool call to make, not a command line
+        if hasattr(runtime.executor, "set_warm_pool"):
+            runtime.executor.set_warm_pool(True)
 
     # -- transport --------------------------------------------------------
 
@@ -202,7 +189,7 @@ class McpServer:
         if cancel.is_set():
             return  # the spec says a cancelled request gets no response
         self._result(request_id, {
-            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=True)}],
+            "content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"), ensure_ascii=True)}],
             "structuredContent": payload,
             "isError": payload.get("status") in ("error", "rejected"),
         })

@@ -25,8 +25,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .jsonutil import dumps_line
 from .procutil import child_options, kill_tree
@@ -176,11 +177,99 @@ class SandboxProcess:
 class SubprocessExecutor:
     """Runs the sandbox as a local process, or as whatever ``command`` wraps
     it in. ``{bootstrap}`` in the command is replaced by the bootstrap code
-    and ``{python}`` by the host interpreter."""
+    and ``{python}`` by the host interpreter.
 
-    def __init__(self, command: Optional[List[str]] = None, env_passthrough: Optional[List[str]] = None) -> None:
+    When ``warm_pool`` is enabled (used by long-lived servers), one virgin
+    process is pre-started and parked at ``ready`` in the background so the
+    next execution skips Python/container startup. Each execution still gets
+    its own disposable process and never shares memory with any prior run.
+    """
+
+    def __init__(
+        self,
+        command: Optional[List[str]] = None,
+        env_passthrough: Optional[List[str]] = None,
+        warm_pool: bool = False,
+    ) -> None:
         self._command = command
         self._passthrough = list(env_passthrough or [])
+        self._warm_pool = bool(warm_pool)
+        self._lock = threading.Lock()
+        self._standby: Optional[SandboxProcess] = None
+        self._warming = False
+        self._closed = False
+
+    def set_warm_pool(self, enabled: bool) -> None:
+        with self._lock:
+            self._warm_pool = bool(enabled)
+            if enabled and not self._closed and self._standby is None and not self._warming:
+                self._trigger_warm_locked()
+            elif not enabled and self._standby is not None:
+                proc, self._standby = self._standby, None
+                proc.kill()
+
+    def _trigger_warm_locked(self) -> None:
+        if not self._warm_pool or self._closed or self._warming or self._standby is not None:
+            return
+        self._warming = True
+        threading.Thread(target=self._warm_one, daemon=True).start()
+
+    def _warm_one(self) -> None:
+        proc: Optional[SandboxProcess] = None
+        try:
+            proc = self.start()
+            proc.send({"op": "init", "runner": RUNNER_SOURCE})
+            deadline = time.monotonic() + 15.0
+            while True:
+                if self._closed or not self._warm_pool:
+                    return
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return
+                try:
+                    frame = proc.recv(min(left, 0.25))
+                except TimeoutError:
+                    continue
+                if frame.get("op") == "ready":
+                    with self._lock:
+                        if self._closed or not self._warm_pool or self._standby is not None:
+                            return
+                        self._standby, proc = proc, None
+                    return
+                return
+        except Exception:
+            return
+        finally:
+            if proc is not None:
+                proc.kill()
+            with self._lock:
+                self._warming = False
+
+    def acquire(self) -> Tuple[SandboxProcess, bool]:
+        """Return ``(proc, already_ready)``. Uses a pre-warmed standby process
+        when one is available and still alive; otherwise starts a fresh one."""
+        with self._lock:
+            proc = self._standby
+            self._standby = None
+            warm = self._warm_pool and not self._closed
+        if proc is not None:
+            if proc.exit_code() is None:
+                if warm:
+                    with self._lock:
+                        self._trigger_warm_locked()
+                return proc, True
+            proc.kill()
+        if warm:
+            with self._lock:
+                self._trigger_warm_locked()
+        return self.start(), False
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            proc, self._standby = self._standby, None
+        if proc is not None:
+            proc.kill()
 
     def argv(self) -> List[str]:
         if self._command is None:

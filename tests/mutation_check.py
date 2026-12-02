@@ -36,7 +36,7 @@ MUTANTS = [
     ("policy: observe mode enforces", "codemode_runtime/policy.py",
      'return self.action if self.enforced else "allow"', "return self.action", UNIT),
     ("budget: an oversized result is returned whole", "codemode_runtime/truncate.py",
-     "if len(text) <= max(0, int(budget)):", "if True:", UNIT),
+     "if total <= budget:", "if True:", UNIT),
     ("fingerprint: key order changes the hash", "codemode_runtime/jsonutil.py",
      "value, sort_keys=True, separators", "value, sort_keys=False, separators", UNIT),
     ("signature: keywords are shown as plain parameters", "codemode_runtime/schema_sig.py",
@@ -90,8 +90,8 @@ MUTANTS = [
     ("approval: a pause never expires", "codemode_runtime/runtime.py",
      "if ttl > 0 and age > ttl and not stale_ok:", "if False:", ["tests/e2e.py", "policy_rules"]),
     ("search: a capped list hides how many matches there are", "codemode_runtime/catalog.py",
-     "return [item[2] for item in scored[:limit]], len(scored)",
-     "return [item[2] for item in scored[:limit]], min(limit, len(scored))", ["tests/e2e.py", "program_api"]),
+     "return hits, len(scored)",
+     "return hits, min(limit, len(scored))", ["tests/e2e.py", "program_api"]),
     ("sandbox: outlives a host that was killed", "codemode_runtime/sandbox_runner.py",
      "                os._exit(70)  # the host is gone; there is nobody to report to",
      "                return  # the host is gone", ["tests/e2e.py", "program_api"]),
@@ -228,11 +228,11 @@ MUTANTS += [
     ("init: the runtime's own server becomes a connector when the project starts it under another name", "codemode_runtime/project.py",
      ' or launcher.is_own_command(parts[0], parts[1:])', "", UNIT),
     ("search: the namespace asked for is ignored", "codemode_runtime/catalog.py",
-     "        if namespace is not None:\n            return self._search_namespace(str(namespace), wanted, limit, shown)",
+     "        if namespace is not None:\n            return self._search_namespace(str(namespace), wanted, limit, shown, describe=describe)",
      "        if False:\n            pass", ["tests/e2e.py", "program_api"]),
     ("search: a search with no namespace is recorded differently than it was", "codemode_runtime/engine.py",
-     'args = {"limit": limit} if namespace is None else {"limit": limit, "namespace": namespace}',
-     'args = {"limit": limit, "namespace": namespace}', ["tests/e2e.py", "program_api"]),
+     '        args: Dict[str, Any] = {"limit": limit}\n        if namespace is not None:\n            args["namespace"] = namespace',
+     '        args: Dict[str, Any] = {"limit": limit, "namespace": namespace}', ["tests/e2e.py", "program_api"]),
     ("init: .gitignore gets the default names whatever folders the project uses", "codemode_runtime/project.py",
      '"gitignore": _update_gitignore(folder, ignore_entries(folder, data_home, config.work_dir)),',
      '"gitignore": _update_gitignore(folder, list(IGNORE_ENTRIES)),', ["tests/e2e.py", "new_project"]),
@@ -323,9 +323,10 @@ MUTANTS += [
 # What a program is given: hints on errors, the shape of the last result.
 MUTANTS += [
     ("shape: the remembered shape of a result holds its content", "codemode_runtime/catalog.py",
-     '"shape": shape_of(value, depth, keys)}', '"shape": value}', ["tests/e2e.py", "discovery"]),
+     "shape_obj = shape_of(value, depth, keys)", "shape_obj = value", ["tests/e2e.py", "discovery"]),
     ("hint: a tool that failed with no hint of its own gets none", "codemode_runtime/engine.py",
-     'if failure.kind == "ToolError" and not error.get("hint"):', "if False:", ["tests/e2e.py", "calls"]),
+     '            if failure.kind in ("ToolError", "BadArguments") and not error.get("hint"):\n',
+     "            if False:\n", ["tests/e2e.py", "calls"]),
     ("hint: the close names of an unknown tool are only in the message", "codemode_runtime/catalog.py",
      '            if close else "Use search(%r) to find tools in %r." % (tool, connector),',
      '            if False else "Use search(%r) to find tools in %r." % (tool, connector),', ["tests/e2e.py", "discovery"]),
@@ -404,6 +405,13 @@ if os.name == "nt":
         ("approval: the null device passes for a terminal", "codemode_runtime/procutil.py",
          "return bool(kernel32.GetConsoleMode(msvcrt.get_osfhandle(stream.fileno()), ctypes.byref(mode)))",
          "return True", ["tests/e2e.py", "policy_rules"]))
+
+MUTANTS += [
+    ("daemon: bad token is accepted", "codemode_runtime/daemon.py",
+     'not hmac.compare_digest(str(req.get("token", "")), token)', "False", UNIT),
+    ("http pool: 3xx redirect is not blocked", "codemode_runtime/connectors/http_pool.py",
+     "if error_threshold and resp.status >= error_threshold:", "if False:", UNIT),
+]
 
 
 def main() -> int:

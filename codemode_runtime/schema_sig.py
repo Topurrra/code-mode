@@ -10,8 +10,9 @@ full schema is always available through ``describe()``.
 
 from __future__ import annotations
 
+import difflib
 import keyword
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 _PRIMITIVES = {
     "string": "str",
@@ -166,3 +167,59 @@ def signature(
     if max_params is not None and len(named) > max_params:
         named = named[:max_params] + ["..."]
     return "%s(%s) -> %s" % (path, ", ".join(named), returns)
+
+
+def _matches_json_type(value: Any, expected: Any) -> bool:
+    if isinstance(expected, list):
+        return any(_matches_json_type(value, item) for item in expected)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "null":
+        return value is None
+    return True
+
+
+def validate_args(args: Dict[str, Any], schema: Any) -> Optional[str]:
+    """Check ``args`` against a tool's ``inputSchema`` to produce an actionable
+    hint when a call fails (missing required params, unknown keys with typo
+    suggestions, or basic type mismatches). Never raises."""
+    if not isinstance(args, dict) or not isinstance(schema, dict):
+        return None
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    required = [r for r in (schema.get("required") or []) if isinstance(r, str)] if isinstance(schema.get("required"), list) else []
+    issues: List[str] = []
+
+    missing = [r for r in required if r not in args]
+    unknown = [k for k in args if props and k not in props] if schema.get("additionalProperties") is False else []
+    if missing:
+        issues.append("missing required: %s" % ", ".join(missing[:8]))
+    if unknown:
+        notes = []
+        known = list(props)
+        for k in unknown[:5]:
+            close = difflib.get_close_matches(k, known, n=1, cutoff=0.6)
+            notes.append("%r (did you mean %r?)" % (k, close[0]) if close else repr(k))
+        issues.append("unexpected arg(s): %s" % ", ".join(notes))
+
+    bad_types: List[str] = []
+    for key, val in args.items():
+        prop = props.get(key)
+        if not isinstance(prop, dict):
+            continue
+        expected = prop.get("type")
+        if expected is not None and not _matches_json_type(val, expected):
+            bad_types.append("%s expected %s, got %s" % (key, expected, type(val).__name__))
+    if bad_types:
+        issues.append("type mismatch: %s" % "; ".join(bad_types[:5]))
+
+    return ("; ".join(issues) + ".") if issues else None

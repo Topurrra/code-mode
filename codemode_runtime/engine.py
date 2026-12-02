@@ -35,12 +35,13 @@ from .executor import RUNNER_SOURCE, SandboxEOF, SandboxProtocolError
 from .jsonutil import byte_len, fingerprint
 from .policy import Policy
 from .records import ExecutionStore, ExecutionView
+from .schema_sig import validate_args
 from .sessions import SnippetStore
 from .truncate import BoundedLog
 
 Approver = Callable[[Dict[str, Any]], Optional[bool]]
 
-# How long past its time limit a call is waited for before the gateway
+_LAZY_STATE_THRESHOLD = 8192  # state values larger than this load on first read
 # answers for it. Connectors enforce the limit themselves and get to say so.
 _GRACE_S = 0.5
 # Printed output and progress texts persisted while a pass runs, per pass.
@@ -99,14 +100,18 @@ def check_program(executor: Any, code: str, timeout_s: float) -> Dict[str, Any]:
     interpreter decides what is valid syntax, not the host's.
     """
     try:
-        proc = executor.start()
+        proc, already_ready = executor.acquire() if hasattr(executor, "acquire") else (executor.start(), False)
     except OSError as exc:
         return {"error": {"type": "ExecutorStartFailed", "message": "could not start the sandbox: %s" % exc,
                           "hint": "Check executor.command in the config; the default needs no setup."}}
     try:
-        proc.send({"op": "init", "runner": RUNNER_SOURCE})
+        if already_ready:
+            proc.send({"op": "run", "code": code, "check": True})
+            sent = True
+        else:
+            proc.send({"op": "init", "runner": RUNNER_SOURCE})
+            sent = False
         deadline = time.monotonic() + timeout_s
-        sent = False
         while True:
             frame = proc.recv(max(0.0, deadline - time.monotonic()))
             if frame.get("op") == "ready" and not sent:
@@ -186,6 +191,7 @@ class Pass:
         self.deadline = 0.0
         self.logs = BoundedLog(int(limits["max_log_chars"]))
         self._open_steps: Dict[int, Any] = {}
+        self._state_in: Dict[str, Any] = {}
         self._handlers = {
             "call": self._on_call,
             "search": self._on_search,
@@ -193,6 +199,7 @@ class Pass:
             "snippet": self._on_snippet,
             "step": self._on_step,
             "step_set": self._on_step_set,
+            "state_get": self._on_state_get,
         }
 
     # -- the loop ---------------------------------------------------------
@@ -209,8 +216,20 @@ class Pass:
     ) -> PassOutcome:
         started = time.monotonic()
         self.deadline = started + float(self.limits["timeout_s"])
+        self._state_in = dict(state_in or {})
+        inline_state: Dict[str, Any] = {}
+        lazy_keys: List[str] = []
+        for k, v in self._state_in.items():
+            try:
+                if byte_len(v) > _LAZY_STATE_THRESHOLD:
+                    lazy_keys.append(k)
+                else:
+                    inline_state[k] = v
+            except (TypeError, ValueError):
+                inline_state[k] = v
+        lazy_keys.sort()
         try:
-            proc = executor.start()
+            proc, already_ready = executor.acquire() if hasattr(executor, "acquire") else (executor.start(), False)
         except OSError as exc:
             return self._finish(
                 PassOutcome(status="error", error={
@@ -221,14 +240,16 @@ class Pass:
                 started,
             )
         try:
-            # send() never blocks or raises; a sandbox that is gone or silent
-            # shows up in _recv, as an exit, a bad frame or a timeout.
-            proc.send({"op": "init", "runner": RUNNER_SOURCE})
-            ready_by = min(self.deadline, started + float(self.limits["startup_timeout_s"]))
-            if self._recv(proc, ready_by, starting=True).get("op") != "ready":
-                raise _Abort("ProtocolError", "the sandbox did not start with a ready frame")
+            if not already_ready:
+                # send() never blocks or raises; a sandbox that is gone or silent
+                # shows up in _recv, as an exit, a bad frame or a timeout.
+                proc.send({"op": "init", "runner": RUNNER_SOURCE})
+                ready_by = min(self.deadline, started + float(self.limits["startup_timeout_s"]))
+                if self._recv(proc, ready_by, starting=True).get("op") != "ready":
+                    raise _Abort("ProtocolError", "the sandbox did not start with a ready frame")
             proc.send({
-                "op": "run", "code": code, "state": state_in, "args": args or {}, "helpers": helpers or {},
+                "op": "run", "code": code, "state": inline_state, "state_lazy": lazy_keys,
+                "args": args or {}, "helpers": helpers or {},
                 "project_root": project_root or "",
                 # A number from --arg and the text it was typed as; see ArgInt in the runner.
                 "args_text": dict(args_text) if isinstance(args_text, dict) else {},
@@ -472,25 +493,46 @@ class Pass:
 
         namespace = frame.get("namespace")
         namespace = str(namespace) if namespace is not None else None
+        describe = bool(frame.get("describe"))
 
         def find() -> Dict[str, Any]:
             # The total travels with the hits: a list that stops at the limit
             # and does not say so reads as "this is everything".
-            hits, total = self.catalog.search_with_total(query, limit, namespace)
+            hits, total = self.catalog.search_with_total(query, limit, namespace, describe=describe)
             return {"hits": hits, "total": total}
 
-        # The namespace is part of the request only when one was given, so a
-        # search without one has the fingerprint it always had.
-        args = {"limit": limit} if namespace is None else {"limit": limit, "namespace": namespace}
+        # The namespace/describe are part of the request only when given, so a
+        # plain search keeps the fingerprint it always had.
+        args: Dict[str, Any] = {"limit": limit}
+        if namespace is not None:
+            args["namespace"] = namespace
+        if describe:
+            args["describe"] = True
         return self._simple("search", query, args, find)
 
     def _on_describe(self, frame: Dict[str, Any]) -> Dict[str, Any]:
+        targets = frame.get("targets")
+        compact = bool(frame.get("compact"))
+        if isinstance(targets, list):
+            clean = [str(t) for t in targets]
+            args: Optional[Dict[str, Any]] = {"targets": clean, "compact": compact}
+            return self._simple(
+                "describe_many",
+                ",".join(clean)[:120],
+                args,
+                lambda: self.catalog.describe_many(clean, compact=compact),
+            )
         target = str(frame.get("target", ""))
-        return self._simple("describe", target, None, lambda: self.catalog.describe(target))
+        args = {"compact": True} if compact else None
+        return self._simple("describe", target, args, lambda: self.catalog.describe(target, compact=compact))
 
     def _on_snippet(self, frame: Dict[str, Any]) -> Dict[str, Any]:
         name = str(frame.get("name", ""))
         return self._simple("snippet", name, None, lambda: {"code": self.snippets.get(name)["code"]})
+
+    def _on_state_get(self, frame: Dict[str, Any]) -> Dict[str, Any]:
+        key = str(frame.get("key", ""))
+        return self._simple("state_get", key, None, lambda: self._state_in.get(key))
 
     def _on_step(self, frame: Dict[str, Any]) -> Dict[str, Any]:
         name = str(frame.get("name", ""))
@@ -662,10 +704,9 @@ class Pass:
                 # approval entry of its own, written before it runs, that
                 # says whose approval it runs under: the log has to answer
                 # "who allowed this call" for every call, one by one.
-                self.store.append(self.exec_id, {
+                self.view.apply(self.store.append(self.exec_id, {
                     "type": "approval", "seqs": [seq], "by": grant.get("by"), "via": "standing", "granted": grant.get("ts"),
-                })
-                self.view.approved.add(seq)
+                }))
                 return {"entry": entry, "info": dict(info, approved=True, standing=True)}
             verdict = None
             if self.approver is not None:
@@ -673,8 +714,7 @@ class Pass:
                 verdict = self.approver({"seq": seq, "tool": entry.path, "args": args, "rule": decision.rule})
                 self.deadline += time.monotonic() - asked  # time spent waiting on a human is not the program's
             if verdict is True:
-                self.store.append(self.exec_id, {"type": "approval", "seqs": [seq], "by": "interactive"})
-                self.view.approved.add(seq)
+                self.view.apply(self.store.append(self.exec_id, {"type": "approval", "seqs": [seq], "by": "interactive"}))
                 return {"entry": entry, "info": dict(info, approved=True)}
             if verdict is False:
                 return {"info": info, "fail": ("denied", {
@@ -743,9 +783,11 @@ class Pass:
                 )
         except ToolFailure as failure:
             error = self._timeout_error(item) if failure.kind == "ToolTimeout" else failure.to_dict()
-            if failure.kind == "ToolError" and not error.get("hint"):
+            if failure.kind in ("ToolError", "BadArguments") and not error.get("hint"):
                 # The tool said no, or refused its arguments, and gave nothing to act on.
-                error["hint"] = "Call it as: %s. describe(%r) shows the schema." % (entry.signature(max_params=12), entry.path)
+                arg_issue = validate_args(item["args"], entry.input_schema)
+                base_hint = "Call it as: %s. describe(%r) shows the schema." % (entry.signature(max_params=12), entry.path)
+                error["hint"] = (arg_issue + " " + base_hint) if arg_issue else base_hint
             if failure.kind == "ToolTimeout" and getattr(failure, "note", ""):
                 error["message"] += "; " + failure.note  # type: ignore[attr-defined]  # what the connector did about it
             if failure.kind == "ToolTimeout" and getattr(failure, "never_started", False):
@@ -883,6 +925,11 @@ class Pass:
                     _DIVERGENCE_HINT,
                 )
         state = frame.get("state") if isinstance(frame.get("state"), dict) else {}
+        untouched = frame.get("state_untouched") if isinstance(frame.get("state_untouched"), list) else []
+        for k in untouched:
+            ks = str(k)
+            if ks in self._state_in and ks not in state:
+                state[ks] = self._state_in[ks]
         notes = [str(note)[:600] for note in (frame.get("notes") if isinstance(frame.get("notes"), list) else [])[:5]]
         if self.cut_short and self.mode == "live":
             notes.append(

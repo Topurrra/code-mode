@@ -41,36 +41,18 @@ _ARGS_PREVIEW_CHARS = 2000
 _START_GRACE_S = 20.0
 
 _TOOL_DESCRIPTION = """\
-Run a Python program that calls tools. Write one program per step, not one call per step.
+Run a Python program that calls tools (one program per step, not one call per step).
 
-Inside the program:
-- tools.<namespace>.<tool>(**arguments) calls a tool and returns a plain Python value. \
-call("namespace.tool", {...}) does the same by name.
-- parallel([("namespace.tool", {...}), ...]) runs independent calls at the same time and \
-returns their results in order. With on_error="return", call() and parallel() give a failure \
-back as a ToolError value instead of raising. repeat("namespace.tool", {...}, n=10) runs one \
-call n times and returns only the failures.
-- search("words") finds tools; search(namespace="name") lists what one namespace offers; \
-describe("namespace.tool") returns the signature and schema. Look a tool up before you call \
-it for the first time. shape(value) shows the keys and types of a result.
-- grep(text, pattern), tail(text, n) and summarize(text) cut long text output down.
-- state is a dict that persists between programs in this session. args holds the arguments \
-this program was started with. project_root is the project's folder: the program runs in an \
-empty folder of its own, so open a project file as open(project_root + "/path").
-- step("name", fn) records the value of fn(). Use it for the time, randomness and anything \
-else that would differ if the program ran again.
-- run("snippet", **args) runs a saved snippet.
-- print() goes to the logs. The value of the last expression, at the top level, is the result \
-(at the end of a trailing if, with or try: that of the branch that ran); return VALUE at the top \
-level ends the program with that value. Return only what you need: filter and aggregate in the program.
+Inside Python (synchronous, no await):
+- tools.<ns>.<tool>(**kw) or call("ns.tool", {...}) -> plain value; on_error="return" returns ToolError instead of raising.
+- parallel([("ns.tool", {...}), ...], on_error=...) runs independent calls concurrently, in order. repeat("ns.tool", {...}, n=10) returns failures only.
+- search(q="", namespace=None, describe=False) finds tools; describe("ns.tool") or describe(["ns.a", ...]) shows schemas; shape(val) shows keys/types.
+- grep(txt, pat), head(txt, n), tail(txt, n), summarize(txt), pick(data, keys), table(rows), diff(a, b) filter/shrink data inside code.
+- state (persists across runs in session), args (caller inputs), project_root (open files via project_root + "/path"), step(name, fn) (records nondeterminism for replay), run("snippet", **args).
+- print() -> logs; last top-level expression (or trailing if/with/try branch, or top-level return VAL) -> result. Filter & aggregate before returning.
+- Uncaught ToolError ends execution.
 
-Calls are synchronous (no await). A failed or denied call raises ToolError(kind, message), \
-which the program can catch; uncaught, it ends the program.
-
-Outcomes: {"status": "completed", "result": ...}, {"status": "error", "error": ...}, or \
-{"status": "paused", "pending": [...]} when a call needs human approval. When paused, nothing \
-pending has run: tell the user, then fetch the outcome later by calling this tool with \
-{"executionId": "..."} instead of code."""
+Outcomes: {"status":"completed","result":...}, {"status":"error","error":...}, or {"status":"paused","pending":[...]} (needs human approval; poll later with {"executionId":"..."})."""
 
 
 class Runtime:
@@ -166,6 +148,8 @@ class Runtime:
             )
 
     def close(self) -> None:
+        if hasattr(self.executor, "close"):
+            self.executor.close()
         if self._catalog is not None:
             self._catalog.close()
             self._catalog = None
@@ -191,18 +175,30 @@ class Runtime:
 
     def tool_description(self) -> str:
         """The whole static prompt. Short on purpose: it names the namespaces
-        and the sandbox functions, and leaves every tool to be discovered."""
+        and the sandbox functions, and leaves every tool to be discovered
+        (listing bare paths only when the whole catalog is tiny)."""
+        ns_info = self.catalog.namespaces()
         lines = []
-        for name, info in self.catalog.namespaces().items():
+        total_tools = 0
+        for name, info in ns_info.items():
             lines.append("%s (%s)" % (name, ("%d tools" % info) if isinstance(info, int) else info))
+            if isinstance(info, int):
+                total_tools += info
         text = _TOOL_DESCRIPTION + "\n\nNamespaces: " + ", ".join(lines) + "."
+        if 0 < total_tools <= 15:
+            names = []
+            for name, info in ns_info.items():
+                if isinstance(info, int) and info > 0:
+                    names.extend(h["path"] for h in self.catalog.search("", limit=15, namespace=name))
+            if names:
+                text += " Tools: " + ", ".join(names[:15]) + "."
         try:
             modules = sorted(self._current_helpers())
         except CodemodeError:
             modules = []
         if modules:
             text += (
-                " This project's own functions are called as helpers.<module>.<function>(); modules: %s. search() lists them."
+                " Helpers: helpers.<module>.<function>(); modules: %s. search() lists them."
                 % ", ".join(modules[:30])
             )
         try:
@@ -326,7 +322,18 @@ class Runtime:
         """
         if not isinstance(code, str) or not code.strip():
             raise UsageError("the program is empty", hint="Pass Python source as the code.")
-        found = check_program(self.executor, code, float(self.limits["startup_timeout_s"]))
+        if self.config.executor_command is None:
+            from .sandbox_runner import _check as sandbox_ast_check, _describe_error as sandbox_describe_error
+
+            try:
+                found = sandbox_ast_check(code)
+            except BaseException as exc:
+                err = sandbox_describe_error(exc)
+                err.setdefault("type", "ProgramError")
+                err.setdefault("message", "the program does not compile")
+                found = {"error": err}
+        else:
+            found = check_program(self.executor, code, float(self.limits["startup_timeout_s"]))
         if found.get("error"):
             return {"status": "error", "check": True, "error": found["error"]}
         report: Dict[str, Any] = {"tools": [], "unknown": []}
@@ -696,15 +703,17 @@ class Runtime:
     # -- discovery and listings (host side) ------------------------------
 
     def search(
-        self, query: str, limit: Optional[int] = None, namespace: Optional[str] = None, full: bool = False
+        self, query: str, limit: Optional[int] = None, namespace: Optional[str] = None, full: bool = False,
+        describe: bool = False,
     ) -> List[Dict[str, Any]]:
         """Tools, snippets and helpers that match, as ``{path, signature,
         description, policy}``. ``namespace`` keeps it to one; ``full`` gives
-        whole descriptions in place of one line each."""
-        return self.catalog.search(query, limit, namespace, full)
+        whole descriptions in place of one line each; ``describe`` attaches
+        compact parameter stubs and last seen result shape."""
+        return self.catalog.search(query, limit, namespace, full, describe=describe)
 
-    def describe(self, target: str) -> Dict[str, Any]:
-        return self.catalog.describe(target)
+    def describe(self, target: str, compact: bool = False) -> Dict[str, Any]:
+        return self.catalog.describe(target, compact=compact)
 
     def list_executions(self, limit: int = 20) -> List[Dict[str, Any]]:
         ids = self.store.ids()[-max(1, int(limit)):]
@@ -771,84 +780,85 @@ class Runtime:
         self.store.clear_cancel(exec_id)
         threading.Thread(target=watch, daemon=True).start()
         runner = self._pass(view, "live", approver, cancel_event)
-        self.store.append(exec_id, {"type": "pass_start", "pass": runner.pass_no, "pid": os.getpid()})
-        try:
-            outcome = runner.run(
-                self.executor, start["code"], start.get("state_in") or {}, start.get("args") or {}, self._helpers_of(start),
-                str(start.get("project_root") or ""),
-                args_text=start.get("args_text") or {},
-            )
-        except KeyboardInterrupt:
-            # Ctrl-C: the sandbox is already stopped (the pass kills it on
-            # the way out). Say how the execution ended before leaving.
-            self.store.append(exec_id, {"type": "end", "status": "error", "error": {
-                "type": "Interrupted",
-                "message": "the execution was interrupted from the keyboard",
-                "hint": "A call that was in flight may or may not have completed: check the target.",
-            }})
-            raise
-        finally:
-            finished.set()
-            self.store.clear_cancel(exec_id)
-        extras: Dict[str, Any] = {}
-        if outcome.status == "paused":
-            self.store.append(exec_id, {
-                "type": "pass_end",
-                "pass": runner.pass_no,
-                "status": "paused",
-                "pending": [p["seq"] for p in outcome.pending],
-                "stats": outcome.stats,
-            })
-        elif outcome.status == "completed":
-            delta, warnings = self._state_delta(start["session"], start.get("state_in") or {}, outcome.state_out)
-            self.sessions.apply_delta(start["session"], delta["set"], delta["delete"])
-            if start.get("state_in") and not any(c.get("kind") == "tool" for c in self.store.view(exec_id).calls.values()):
-                # A flag kept in state can make a program skip all its work and
-                # still look like a success. Say so, where the caller reads it.
-                warnings.append(
-                    "No tool was called, although state was not empty when this program started: the result came "
-                    "from state or from the program alone. If you expected work to be done, check state for a value "
-                    "an earlier program left (a flag, a saved result) and run again."
+        with self.store.writer(exec_id):
+            view.apply(self.store.append(exec_id, {"type": "pass_start", "pass": runner.pass_no, "pid": os.getpid()}))
+            try:
+                outcome = runner.run(
+                    self.executor, start["code"], start.get("state_in") or {}, start.get("args") or {}, self._helpers_of(start),
+                    str(start.get("project_root") or ""),
+                    args_text=start.get("args_text") or {},
                 )
-            result_text = canonical(outcome.result)
-            fits = len(result_text) <= int(self.limits["max_value_bytes"])
-            self.store.append(exec_id, {"type": "pass_end", "pass": runner.pass_no, "status": "completed"})
-            self.store.append(exec_id, {
-                "type": "end",
-                "status": "completed",
-                # A result too large for the log is hashed, not stored; the
-                # caller still receives it, within the output budget.
-                "result": outcome.result if fits else None,
-                "result_omitted": not fits,
-                "result_chars": len(result_text),
-                "result_sha256": sha256_hex(result_text),
-                "result_repr": outcome.result_repr,
-                "state_out_sha256": sha256_hex(canonical(outcome.state_out)),
-                "state_delta": {"set": sorted(delta["set"]), "delete": delta["delete"]},
-                "logs": outcome.logs,
-                "logs_dropped": outcome.logs_dropped,
-                "stats": outcome.stats,
-                "warnings": warnings + outcome.notes,
-            })
-            if not fits:
-                extras["live_result"] = outcome.result
-        else:
-            self.store.append(exec_id, {"type": "pass_end", "pass": runner.pass_no, "status": "error"})
-            self.store.append(exec_id, {
-                "type": "end",
-                "status": "error",
-                "error": outcome.error,
-                # What the program held when it failed. Kept here, where it
-                # can be fetched; the payload shows only the shapes.
-                "vars": outcome.vars,
-                "vars_omitted": outcome.vars_omitted,
-                "logs": outcome.logs,
-                "logs_dropped": outcome.logs_dropped,
-                "stats": outcome.stats,
-            })
+            except KeyboardInterrupt:
+                # Ctrl-C: the sandbox is already stopped (the pass kills it on
+                # the way out). Say how the execution ended before leaving.
+                self.store.append(exec_id, {"type": "end", "status": "error", "error": {
+                    "type": "Interrupted",
+                    "message": "the execution was interrupted from the keyboard",
+                    "hint": "A call that was in flight may or may not have completed: check the target.",
+                }})
+                raise
+            finally:
+                finished.set()
+                self.store.clear_cancel(exec_id)
+            extras: Dict[str, Any] = {}
+            if outcome.status == "paused":
+                view.apply(self.store.append(exec_id, {
+                    "type": "pass_end",
+                    "pass": runner.pass_no,
+                    "status": "paused",
+                    "pending": [p["seq"] for p in outcome.pending],
+                    "stats": outcome.stats,
+                }))
+            elif outcome.status == "completed":
+                delta, warnings = self._state_delta(start["session"], start.get("state_in") or {}, outcome.state_out)
+                self.sessions.apply_delta(start["session"], delta["set"], delta["delete"])
+                if start.get("state_in") and not any(c.get("kind") == "tool" for c in view.calls.values()):
+                    # A flag kept in state can make a program skip all its work and
+                    # still look like a success. Say so, where the caller reads it.
+                    warnings.append(
+                        "No tool was called, although state was not empty when this program started: the result came "
+                        "from state or from the program alone. If you expected work to be done, check state for a value "
+                        "an earlier program left (a flag, a saved result) and run again."
+                    )
+                result_text = canonical(outcome.result)
+                fits = len(result_text) <= int(self.limits["max_value_bytes"])
+                view.apply(self.store.append(exec_id, {"type": "pass_end", "pass": runner.pass_no, "status": "completed"}))
+                view.apply(self.store.append(exec_id, {
+                    "type": "end",
+                    "status": "completed",
+                    # A result too large for the log is hashed, not stored; the
+                    # caller still receives it, within the output budget.
+                    "result": outcome.result if fits else None,
+                    "result_omitted": not fits,
+                    "result_chars": len(result_text),
+                    "result_sha256": sha256_hex(result_text),
+                    "result_repr": outcome.result_repr,
+                    "state_out_sha256": sha256_hex(canonical(outcome.state_out)),
+                    "state_delta": {"set": sorted(delta["set"]), "delete": delta["delete"]},
+                    "logs": outcome.logs,
+                    "logs_dropped": outcome.logs_dropped,
+                    "stats": outcome.stats,
+                    "warnings": warnings + outcome.notes,
+                }))
+                if not fits:
+                    extras["live_result"] = outcome.result
+            else:
+                view.apply(self.store.append(exec_id, {"type": "pass_end", "pass": runner.pass_no, "status": "error"}))
+                view.apply(self.store.append(exec_id, {
+                    "type": "end",
+                    "status": "error",
+                    "error": outcome.error,
+                    # What the program held when it failed. Kept here, where it
+                    # can be fetched; the payload shows only the shapes.
+                    "vars": outcome.vars,
+                    "vars_omitted": outcome.vars_omitted,
+                    "logs": outcome.logs,
+                    "logs_dropped": outcome.logs_dropped,
+                    "stats": outcome.stats,
+                }))
         # Housekeeping, at most once every few hours per data directory.
         self.store.auto_prune(float(self.config.retention["max_age_days"]) * 86400.0, int(self.config.retention["max_executions"]))
-        return self._payload(self.store.view(exec_id), outcome=outcome, **extras)
+        return self._payload(view, outcome=outcome, **extras)
 
     def _state_delta(self, session: str, before: Dict[str, Any], after: Dict[str, Any]) -> Any:
         """What this execution changed in ``state``, cut down to the size
@@ -1073,11 +1083,18 @@ def _duration(seconds: float) -> str:
 def summarize_stats(stats: Dict[str, Any], payload: Dict[str, Any]) -> str:
     """One line a human can read: what code mode saved on this execution."""
     returned = len(canonical(payload.get("result"))) + len(payload.get("logs", ""))
-    text = "%d tool call(s), %d replayed step(s), %d bytes of tool results stayed in the sandbox, %d bytes returned, %d ms" % (
+    kept_in_sbx = int(stats.get("toolResultBytes", 0) or 0)
+    saved_note = ""
+    if kept_in_sbx > 0:
+        total = kept_in_sbx + returned
+        pct = max(0, min(99, int(round(100.0 * (1.0 - (returned / float(total))))))) if total else 0
+        saved_note = " (~%d%% kept out of context)" % pct
+    text = "%d tool call(s), %d replayed step(s), %d bytes of tool results stayed in the sandbox, %d bytes returned%s, %d ms" % (
         stats.get("toolCalls", 0),
         stats.get("replayed", 0),
-        stats.get("toolResultBytes", 0),
+        kept_in_sbx,
         returned,
+        saved_note,
         stats.get("durationMs", 0),
     )
     return truncate_text(text, 400)[0]

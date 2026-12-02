@@ -19,6 +19,7 @@ the program already holds.
 
 import ast
 import builtins
+import difflib
 import io
 import json
 import linecache
@@ -579,11 +580,16 @@ def _info_text(info):
         lines = [str(info.get("signature", info.get("path", "")))]
         if info.get("description"):
             lines.append("  " + " ".join(str(info["description"]).split()))
+        if isinstance(info.get("params"), dict) and info["params"]:
+            for pname, pdesc in info["params"].items():
+                lines.append("  param %s: %s" % (pname, pdesc))
         policy = str(info.get("policy", ""))
         if info.get("policyDependsOnArguments"):
             policy += " (some rules depend on the arguments)"
         lines.append("  policy: " + policy)
-        if "outputSchema" not in info:
+        if "lastResultShape" in info:
+            lines.append("  lastResultShape: " + json.dumps(info["lastResultShape"], separators=(",", ":")))
+        elif "outputSchema" not in info:
             lines.append("  result: no schema published; look at one result with shape(value)")
         return "\n".join(lines)
     if kind == "namespace":
@@ -595,7 +601,7 @@ def _info_text(info):
     return json.dumps(dict(info), indent=1, sort_keys=True)
 
 
-def search(query="", limit=None, namespace=None):
+def search(query="", limit=None, namespace=None, describe=False):
     """Find tools, snippets and helpers. Returns a list of one-line entries.
 
     With no ``limit`` a query returns its 10 best matches and an empty query
@@ -605,13 +611,16 @@ def search(query="", limit=None, namespace=None):
 
     ``namespace`` keeps the search to one server's tools:
     ``search(namespace="files")`` lists what that server offers, each with
-    its description and its policy.
+    its description and its policy. ``describe=True`` includes compact
+    parameter descriptions and ``lastResultShape`` in the same call.
     """
     frame = {"op": "search", "query": str(query)}
     if limit is not None:
         frame["limit"] = int(limit)
     if namespace is not None:
         frame["namespace"] = str(namespace)
+    if describe:
+        frame["describe"] = True
     value = _channel.request(frame)["value"]
     if isinstance(value, dict):
         hits = _Listing(value.get("hits") or [])
@@ -626,13 +635,30 @@ def search(query="", limit=None, namespace=None):
     return hits
 
 
-def describe(target):
-    """Full detail for ``"namespace.tool"``, a namespace, or ``"snippet:name"``.
+def describe(target, compact=None):
+    """Detail for ``"namespace.tool"``, a namespace, ``"snippet:name"``, or a
+    list of targets.
 
     Returns a dict (``signature``, ``description``, ``inputSchema``,
-    ``policy``, ...); ``str(describe(x))`` is a short text.
+    ``policy``, ...); ``str(describe(x))`` is a short text. ``compact=True``
+    (default when passing a list) returns parameter stubs instead of the raw
+    JSON schema.
     """
-    return _Info(_channel.request({"op": "describe", "target": str(target)})["value"])
+    if isinstance(target, (list, tuple)):
+        targets = [str(item) for item in target]
+        use_compact = True if compact is None else bool(compact)
+        frame = {"op": "describe", "targets": targets, "compact": use_compact}
+        raw = _channel.request(frame)["value"]
+        out = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                out[k] = _Info(v) if isinstance(v, dict) else v
+        return out
+    use_compact = bool(compact) if compact is not None else False
+    frame = {"op": "describe", "target": str(target)}
+    if use_compact:
+        frame["compact"] = True
+    return _Info(_channel.request(frame)["value"])
 
 
 def step(name, fn):
@@ -792,6 +818,210 @@ def shape(value, depth=3, keys=12):
             return "list[%d]" % len(value)
         return {"list": len(value), "of": shape(value[0], depth - 1, keys)}
     return type(value).__name__
+
+
+def pick(data, keys):
+    """Project only ``keys`` from a dict or a list of dicts."""
+    if isinstance(keys, str):
+        wanted = [k.strip() for k in keys.split(",") if k.strip()]
+    else:
+        wanted = list(keys)
+    if isinstance(data, dict):
+        return dict((k, data[k]) for k in wanted if k in data)
+    if isinstance(data, (list, tuple)):
+        return [dict((k, row[k]) for k in wanted if k in row) if isinstance(row, dict) else row for row in data]
+    return data
+
+
+def table(rows, cols=None, format="compact"):
+    """Pack a list of dicts into a token-efficient table.
+
+    - ``format="compact"`` (default): ``{"cols": [...], "rows": [[...]]}``,
+      avoiding repeated keys on every row.
+    - ``format="tsv"``: tab-separated string with header.
+    - ``format="markdown"``: Markdown table string.
+    """
+    rows = list(rows or [])
+    if cols is None:
+        seen = []
+        seen_set = set()
+        for row in rows:
+            if isinstance(row, dict):
+                for k in row.keys():
+                    ks = str(k)
+                    if ks not in seen_set:
+                        seen_set.add(ks)
+                        seen.append(ks)
+        cols = seen
+    else:
+        cols = [str(c) for c in cols]
+    matrix = []
+    for row in rows:
+        if isinstance(row, dict):
+            matrix.append([row.get(c) for c in cols])
+        elif isinstance(row, (list, tuple)):
+            matrix.append(list(row[:len(cols)]))
+        else:
+            matrix.append([row])
+    fmt = str(format or "compact").lower()
+    if fmt == "tsv":
+        lines = ["\t".join(cols)]
+        for r in matrix:
+            lines.append("\t".join("" if v is None else str(v).replace("\t", " ").replace("\n", "\\n") for v in r))
+        return "\n".join(lines)
+    if fmt in ("markdown", "md"):
+        lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
+        for r in matrix:
+            lines.append("| " + " | ".join("" if v is None else str(v).replace("|", "\\|").replace("\n", " ") for v in r) + " |")
+        return "\n".join(lines)
+    return {"cols": cols, "rows": matrix}
+
+
+def _diff_walk(a, b, prefix, changes):
+    if type(a) is not type(b) and not (isinstance(a, (int, float)) and not isinstance(a, bool) and isinstance(b, (int, float)) and not isinstance(b, bool)):
+        changes.append({"path": prefix or "$", "before": a, "after": b})
+        return
+    if isinstance(a, dict):
+        for k in sorted(set(a) | set(b), key=lambda x: str(x)):
+            sub = ("%s.%s" % (prefix, k)) if prefix else str(k)
+            if k not in a:
+                changes.append({"path": sub, "added": b[k]})
+            elif k not in b:
+                changes.append({"path": sub, "removed": a[k]})
+            else:
+                _diff_walk(a[k], b[k], sub, changes)
+        return
+    if isinstance(a, list):
+        common = min(len(a), len(b))
+        for i in range(common):
+            sub = "%s.%d" % (prefix, i) if prefix else str(i)
+            _diff_walk(a[i], b[i], sub, changes)
+        for i in range(common, len(b)):
+            sub = "%s.%d" % (prefix, i) if prefix else str(i)
+            changes.append({"path": sub, "added": b[i]})
+        for i in range(common, len(a)):
+            sub = "%s.%d" % (prefix, i) if prefix else str(i)
+            changes.append({"path": sub, "removed": a[i]})
+        return
+    if a != b:
+        changes.append({"path": prefix or "$", "before": a, "after": b})
+
+
+def diff(a, b, limit=50):
+    """Compact structural diff for dicts/lists or unified diff for strings."""
+    limit = max(1, int(limit))
+    if isinstance(a, str) and isinstance(b, str):
+        lines = list(difflib.unified_diff(a.splitlines(), b.splitlines(), fromfile="before", tofile="after", lineterm=""))
+        out = _Listing(lines[:limit])
+        out.total = len(lines)
+        out.more = max(0, len(lines) - limit)
+        return out
+    changes = []
+    _diff_walk(a, b, "", changes)
+    out = _Listing(changes[:limit])
+    out.total = len(changes)
+    out.more = max(0, len(changes) - limit)
+    return out
+
+
+class _LazyState(dict):
+    """Session ``state`` dict that fetches large (>8 KB) keys from the host
+    only when the program reads them, and leaves untouched keys on the host."""
+
+    def __init__(self, initial, lazy_keys):
+        dict.__init__(self, initial or {})
+        self._lazy = set(lazy_keys or ())
+
+    def _fetch(self, key):
+        if key in self._lazy:
+            self._lazy.remove(key)
+            val = _channel.request({"op": "state_get", "key": str(key)})["value"]
+            dict.__setitem__(self, key, val)
+            return val
+        raise KeyError(key)
+
+    def _materialize_all(self):
+        for k in sorted(self._lazy):
+            self._fetch(k)
+
+    def __contains__(self, key):
+        return dict.__contains__(self, key) or key in self._lazy
+
+    def __len__(self):
+        return dict.__len__(self) + len(self._lazy)
+
+    def __iter__(self):
+        for k in dict.__iter__(self):
+            yield k
+        for k in sorted(self._lazy):
+            yield k
+
+    def __getitem__(self, key):
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        return self._fetch(key)
+
+    def get(self, key, default=None):
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        if key in self._lazy:
+            return self._fetch(key)
+        return default
+
+    def __setitem__(self, key, value):
+        self._lazy.discard(key)
+        dict.__setitem__(self, key, value)
+
+    def __delitem__(self, key):
+        if key in self._lazy:
+            self._lazy.remove(key)
+            return
+        dict.__delitem__(self, key)
+
+    def pop(self, key, *args):
+        if key in self._lazy:
+            val = self._fetch(key)
+            dict.__delitem__(self, key)
+            return val
+        return dict.pop(self, key, *args)
+
+    def setdefault(self, key, default=None):
+        if key in self._lazy:
+            return self._fetch(key)
+        return dict.setdefault(self, key, default)
+
+    def update(self, *args, **kwargs):
+        other = dict(*args, **kwargs)
+        for k in other:
+            self._lazy.discard(k)
+        dict.update(self, other)
+
+    def clear(self):
+        self._lazy.clear()
+        dict.clear(self)
+
+    def keys(self):
+        return list(dict.keys(self)) + sorted(self._lazy)
+
+    def values(self):
+        self._materialize_all()
+        return dict.values(self)
+
+    def items(self):
+        self._materialize_all()
+        return dict.items(self)
+
+    def copy(self):
+        self._materialize_all()
+        return dict.copy(self)
+
+    def __eq__(self, other):
+        self._materialize_all()
+        return dict.__eq__(self, other)
+
+    def __repr__(self):
+        self._materialize_all()
+        return dict.__repr__(self)
 
 
 # -- running the program --------------------------------------------------
@@ -1024,11 +1254,17 @@ def _encode_state(state):
     if not isinstance(state, dict):
         raise TypeError("state must be a dict, not %s" % type(state).__name__)
     out = {}
-    for key, value in state.items():
+    untouched = []
+    if isinstance(state, _LazyState):
+        untouched = sorted(state._lazy)
+        items = dict.items(state)
+    else:
+        items = state.items()
+    for key, value in items:
         if not isinstance(key, str):
             raise TypeError("state keys must be strings, got %r" % (key,))
         out[key] = _jsonable(value, "state[%r]" % key)
-    return out
+    return out, untouched
 
 
 def _snapshot(namespace, initial, budget):
@@ -1211,7 +1447,10 @@ def _main():
         "head": head,
         "summarize": summarize,
         "shape": shape,
-        "state": job.get("state") or {},
+        "pick": pick,
+        "table": table,
+        "diff": diff,
+        "state": _LazyState(job.get("state") or {}, job.get("state_lazy") or []),
         "args": _program_args(job.get("args"), job.get("args_text")),
         # The project's folder, as text. The program itself runs in an empty
         # folder, so this is how it names a file of the project.
@@ -1230,12 +1469,14 @@ def _main():
         else:
             value = _exec_block(job["code"], namespace, "<code>", notes)
             result, was_repr = _encode_result(value)
+            encoded_state, untouched_state = _encode_state(namespace.get("state"))
             frame = {
                 "op": "done",
                 "ok": True,
                 "result": result,
                 "result_repr": was_repr,
-                "state": _encode_state(namespace.get("state")),
+                "state": encoded_state,
+                "state_untouched": untouched_state,
                 "notes": (notes if result is None else []) + _arg_notes,
             }
     except BaseException as exc:  # SystemExit and KeyboardInterrupt are outcomes too

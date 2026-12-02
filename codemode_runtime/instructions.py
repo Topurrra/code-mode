@@ -21,67 +21,44 @@ _INSIDE = """\
 
 | Name | Use |
 |---|---|
-| `tools.<namespace>.<tool>(**args)` | Call a tool. It returns a plain Python value. |
-| `call("namespace.tool", {...})` | The same, by name. With `on_error="return"` a failure comes back as a `ToolError` value instead of raising. |
-| `parallel([("namespace.tool", {...}), ...])` | Run independent calls at the same time. Results come back in order. It takes `on_error="return"` too. |
-| `repeat("namespace.tool", {...}, n=10)` | Run one call n times and get back only the failures. |
-| `search("words")` | Find tools. Returns one-line signatures; `.more` says how many matches were left out. `search(namespace="name")` lists what one namespace offers. |
-| `describe("namespace.tool")` | The signature, the schema and the policy of one tool. |
-| `shape(value)` | The keys and types of a value, without its content. |
-| `grep(text, pattern)`, `tail(text, n)`, `summarize(text)` | Cut long text output down inside the program. |
-| `state` | A dict that persists between programs in this session. |
-| `args` | The arguments this program was started with. |
-| `project_root` | The project's folder. A program runs in an empty folder of its own: open a project file as `open(project_root + "/path")`. |
-| `step("name", fn)` | Record a value that changes between runs, such as the time or a random number. |
-| `helpers.<module>.<function>()` | This project's own helper functions, if it has any; `search()` lists them. |
-| `ToolError` | Raised when a call is denied, fails or is unknown. It has `.kind`, `.message` and `.hint`. |
+| `tools.<ns>.<tool>(**args)` | Call a tool (returns plain Python value). |
+| `call("ns.tool", {...})` | Call by name. `on_error="return"` returns `ToolError` instead of raising. |
+| `parallel([("ns.tool", {...}), ...])` | Run independent calls concurrently, in order. Takes `on_error="return"`. |
+| `repeat("ns.tool", {...}, n=10)` | Run one call n times; return failures only. |
+| `search("words", describe=False)` | Find tools (`describe=True` includes param stubs & result shape; `namespace="name"` filters one server). `.more` shows omitted count. |
+| `describe("ns.tool")` / `describe([...])` | Signature, schema (`compact=True` omits raw schema), policy; pass a list to batch. |
+| `shape(value)` | Keys and types without content. |
+| `grep(text, pat)`, `head(text, n)`, `tail(text, n)`, `summarize(text)` | Filter long text inside the program. |
+| `pick(data, keys)`, `table(rows)`, `diff(a, b)` | Project fields, pack tabular dicts compactly, or diff values before returning. |
+| `state` | Dict persisted across programs in this session. |
+| `args` | Caller inputs (`--arg` / `args`). |
+| `project_root` | Project folder (`open(project_root + "/path")`, since sandbox cwd is empty). |
+| `step("name", fn)` | Record nondeterministic values (time, random) for replay. |
+| `helpers.<mod>.<fn>()` | Project helpers (`search()` lists them). |
+| `ToolError` | Raised on failure/denial (`.kind`, `.message`, `.hint`). |
 
 Rules:
-
-- **One program per step.** Do not make one call per program.
-- **Look a tool up before its first use**, with `search` and `describe`. If
-  `describe` shows no result schema, look at one result with `shape(value)`
-  before you write code that indexes it.
-- **Independent calls go in `parallel`.**
-- **Return only what you need.** The result is the value of the last
-  expression: at the top level, or at the end of the `if`, `with` or `try`
-  branch that ran. `return value` at the top level ends the program with
-  that value. A value inside a loop is not the result. Filter, count and
-  join in the program. `print()` goes to the logs: keep it short.
-- **Expect failures.** An uncaught `ToolError` ends the program. Wrap calls
-  that may fail in `try/except ToolError`, or use `on_error="return"`.
-- **Believe the counts.** When a list says it was cut (`.more`, a `total`
-  next to the items, `truncated: true`), it was. Ask for the rest or use the
-  count; do not count the items you were given.
-- **Keep what you read in `state`**, so the next program does not fetch it
-  again.
+- **One program per step**; put independent calls in `parallel(...)`.
+- **Discover before calling:** use `search` and `describe`; if no output schema, inspect one sample with `shape(value)`.
+- **Return only what you need:** last top-level expression (or trailing `if`/`with`/`try` branch, or top-level `return VALUE`) is the result; values inside loops are ignored. Keep `print()` short.
+- **Handle errors & counts:** catch `ToolError` or use `on_error="return"`; trust `.more`, `total`, and `truncated: true`.
+- **Cache fetched data in `state`** across turns.
 """
 
 _APPROVALS = """\
 ### Approvals and denials
 
-A call that the policy marks `ask` pauses the run (`status: paused`). Nothing
-pending has run.
-
-- Tell the user what is pending and why, and give them the command from the
-  `hint`. Approving is for the user, in their own terminal.
-- Never approve it yourself, and never change the policy, the config or the
-  `{data}/` folder to get past a pause or a denial.
-- A denied call (`PolicyDenied`) is final. Do not look for another way to
-  make it; tell the user which rule denied it.
-- After the user approves, fetch the outcome by its `executionId`.
+An `ask` call pauses (`status: paused`); nothing pending ran.
+- Report what is pending and the command from `hint`; only a human at a terminal approves.
+- Never approve it yourself, or edit policy, config, or the `{data}/` folder to bypass a pause or denial.
+- `PolicyDenied` is final; tell the user which rule denied it.
+- After approval, fetch the outcome via `executionId`.
 
 ### When not to use it
-
-- One call that returns little: call the tool directly.
-- Work with no tool behind it, such as editing a file: use your normal tools.
+- Single trivial call: call directly. Plain file edits with no tool: use normal file tools.
 
 ### Care
-
-- Stay inside the project folder. Do not search the whole disk, and do not
-  load the machine on purpose.
-- Secrets stay in environment variables. Never write a token into a program
-  or into the config.
+- Stay inside the project folder; keep secrets in env vars, never in code or config.
 """
 
 _CLI = """\

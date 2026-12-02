@@ -118,7 +118,21 @@ def _whole(text: str) -> str:
 
 
 def _tokens(text: str) -> List[str]:
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(text))
+    text = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", text)
     return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _param_tokens(schema: Any) -> List[str]:
+    if not isinstance(schema, dict):
+        return []
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return []
+    out: List[str] = []
+    for name in list(props)[:40]:
+        out.extend(_tokens(str(name)))
+    return out
 
 
 def default_limit(query: str) -> int:
@@ -139,11 +153,42 @@ def _score(wanted: List[str], name_tokens: set, text_tokens: set) -> int:
             score += 4
         elif any(_related(token, t) for t in name_tokens):
             score += 3
+            if any(t.startswith(token) for t in name_tokens):
+                score += 1
         elif token in text_tokens:
             score += 2
         elif any(_related(token, t) for t in text_tokens):
             score += 1
     return score
+
+
+def _compact_params(schema: Any, max_params: int = 12) -> Dict[str, str]:
+    """One-line parameter summary for compact describe / search(describe=True)."""
+    if not isinstance(schema, dict):
+        return {}
+    props = schema.get("properties")
+    if not isinstance(props, dict) or not props:
+        return {}
+    required = set(schema.get("required") or []) if isinstance(schema.get("required"), list) else set()
+    out: Dict[str, str] = {}
+    for name in list(props)[:max_params]:
+        prop = props.get(name)
+        if not isinstance(prop, dict):
+            out[str(name)] = "required" if name in required else "optional"
+            continue
+        parts: List[str] = []
+        if name in required:
+            parts.append("required")
+        enum = prop.get("enum")
+        if isinstance(enum, list) and enum:
+            parts.append("enum=" + "|".join(repr(v) for v in enum[:6]))
+        desc = " ".join(str(prop.get("description") or "").split())
+        if desc:
+            parts.append(desc if len(desc) <= 100 else desc[:97] + "...")
+        out[str(name)] = "; ".join(parts) if parts else str(prop.get("type", "any"))
+    if len(props) > max_params:
+        out["..."] = "+%d more params" % (len(props) - max_params)
+    return out
 
 
 def _pruned(node: Any, depth: int, description_chars: int) -> Any:
@@ -216,6 +261,8 @@ class ToolListCache:
     def __init__(self, folder: Path, ttl_s: float) -> None:
         self._folder = Path(folder)
         self._ttl = float(ttl_s)
+        self._shape_lock = threading.Lock()
+        self._saved_shapes: Dict[str, str] = {}
 
     def _path(self, name: str) -> Path:
         return self._folder / ("tools-%s.json" % name)
@@ -250,20 +297,28 @@ class ToolListCache:
     def save_shape(self, path: str, value: Any) -> None:
         """Keep the shape of the last result of a tool: keys and types, no
         content. One small file per tool, so that two processes calling
-        different tools never write the same file. It never raises."""
+        different tools never write the same file. Skips writing when the
+        shape has not changed since the last call. It never raises."""
         try:
-            text = ""
+            shape_json = ""
+            shape_obj: Any = None
             for depth, keys in ((3, 12), (2, 8), (1, 8)):
-                text = json.dumps({"saved": time.time(), "shape": shape_of(value, depth, keys)}, ensure_ascii=True)
-                if len(text) <= _SHAPE_CHARS:
+                shape_obj = shape_of(value, depth, keys)
+                shape_json = json.dumps(shape_obj, ensure_ascii=True, separators=(",", ":"))
+                if len(shape_json) <= _SHAPE_CHARS - 40:
                     break
-            if len(text) > _SHAPE_CHARS:
+            if len(shape_json) > _SHAPE_CHARS - 40:
                 return
-            self._folder.mkdir(parents=True, exist_ok=True)
-            target = self._shape_path(path)
-            tmp = target.with_name("%s.%d.tmp" % (target.name, os.getpid()))
-            tmp.write_text(text, encoding="ascii")
-            os.replace(tmp, target)
+            with self._shape_lock:
+                if self._saved_shapes.get(path) == shape_json:
+                    return
+                self._folder.mkdir(parents=True, exist_ok=True)
+                target = self._shape_path(path)
+                tmp = target.with_name("%s.%d.%d.tmp" % (target.name, os.getpid(), threading.get_ident()))
+                text = json.dumps({"saved": time.time(), "shape": shape_obj}, ensure_ascii=True, separators=(",", ":"))
+                tmp.write_text(text, encoding="ascii")
+                os.replace(tmp, target)
+                self._saved_shapes[path] = shape_json
         except Exception:
             pass  # a note that cannot be kept must never fail a call
 
@@ -275,6 +330,8 @@ class ToolListCache:
             return None
 
     def clear(self) -> None:
+        with self._shape_lock:
+            self._saved_shapes.clear()
         try:
             for pattern in ("tools-*.json", "shape-*.json"):  # what was listed, and what was seen of results
                 for path in self._folder.glob(pattern):
@@ -463,12 +520,31 @@ class Catalog:
         )
 
     def search(
-        self, query: str, limit: Optional[int] = None, namespace: Optional[str] = None, full: bool = False
+        self, query: str, limit: Optional[int] = None, namespace: Optional[str] = None, full: bool = False,
+        describe: bool = False,
     ) -> List[Dict[str, Any]]:
-        return self.search_with_total(query, limit, namespace, full)[0]
+        return self.search_with_total(query, limit, namespace, full, describe=describe)[0]
+
+    def _hit(self, entry: ToolEntry, shown: Any, with_detail: bool) -> Dict[str, Any]:
+        hit: Dict[str, Any] = {
+            "path": entry.path,
+            "signature": entry.signature(max_params=12 if with_detail else 8),
+            "description": shown(entry.description),
+            "policy": self._policy.decide(entry.path, None, entry.original_path).action,
+        }
+        if with_detail:
+            params = _compact_params(entry.input_schema)
+            if params:
+                hit["params"] = params
+            if entry.output_schema is None and self._cache is not None:
+                seen = self._cache.load_shape(entry.path)
+                if seen is not None:
+                    hit["lastResultShape"] = seen
+        return hit
 
     def search_with_total(
-        self, query: str, limit: Optional[int] = None, namespace: Optional[str] = None, full: bool = False
+        self, query: str, limit: Optional[int] = None, namespace: Optional[str] = None, full: bool = False,
+        describe: bool = False,
     ) -> Tuple[List[Dict[str, Any]], int]:
         """Rank tools and snippets by word overlap. Deliberately simple: the
         ranking is easy to predict and needs no index or model.
@@ -484,22 +560,20 @@ class Catalog:
         A description is one line, cut to fit a listing. ``full`` gives it
         whole, as ``describe()`` does, for a caller that builds something out
         of the list (a prompt, a table) and would otherwise ask once per tool.
+        ``describe`` adds compact parameter descriptions and last seen result
+        shape to each hit in the same round trip.
         """
         limit = max(1, min(int(default_limit(query) if limit is None else limit), MAX_SEARCH_RESULTS))
         wanted = _tokens(str(query))
         shown = _whole if full else _summary
         if namespace is not None:
-            return self._search_namespace(str(namespace), wanted, limit, shown)
+            return self._search_namespace(str(namespace), wanted, limit, shown, describe=describe)
         scored = []
         for entry in self._all():
-            score = _score(wanted, set(_tokens(entry.path)), set(_tokens(entry.description)))
+            text_tokens = set(_tokens(entry.description)) | set(_param_tokens(entry.input_schema))
+            score = _score(wanted, set(_tokens(entry.path)), text_tokens)
             if score or not wanted:
-                scored.append((-score, entry.path, {
-                    "path": entry.path,
-                    "signature": entry.signature(max_params=8),
-                    "description": shown(entry.description),
-                    "policy": self._policy.decide(entry.path, None, entry.original_path).action,
-                }))
+                scored.append((-score, entry.path, entry))
         for snippet in self._list_snippets():
             score = _score(wanted, set(_tokens(snippet["name"])), set(_tokens(snippet.get("description", ""))))
             if score or not wanted:
@@ -511,7 +585,11 @@ class Catalog:
                 }))
         scored.extend((-score, "~~" + hit["path"], hit) for score, hit in self._helper_hits(wanted, shown))
         scored.sort(key=lambda item: (item[0], item[1]))
-        return [item[2] for item in scored[:limit]], len(scored)
+        hits = [
+            self._hit(item[2], shown, describe) if isinstance(item[2], ToolEntry) else item[2]
+            for item in scored[:limit]
+        ]
+        return hits, len(scored)
 
     def _helper_hits(self, wanted: List[str], shown: Any = _summary) -> List[Tuple[int, Dict[str, Any]]]:
         """The project's helper functions that match, each with its score. A
@@ -529,7 +607,7 @@ class Catalog:
         return hits
 
     def _search_namespace(
-        self, namespace: str, wanted: List[str], limit: int, shown: Any = _summary
+        self, namespace: str, wanted: List[str], limit: int, shown: Any = _summary, describe: bool = False
     ) -> Tuple[List[Dict[str, Any]], int]:
         helpers = namespace == "helpers" and "helpers" not in self._connectors
         if not helpers and namespace not in self._connectors:
@@ -537,21 +615,21 @@ class Catalog:
                 "UnknownTool",
                 "no namespace %r. Namespaces: %s." % (namespace, ", ".join(sorted(self._connectors)) or "none"),
             )
-        rows: List[Tuple[int, int, Dict[str, Any]]] = []
+        rows: List[Tuple[int, int, Any]] = []
         if helpers:
             rows = [(-score, index, hit) for index, (score, hit) in enumerate(self._helper_hits(wanted, shown))]
         else:
             for entry in self._load(namespace).values():
-                score = _score(wanted, set(_tokens(entry.path)), set(_tokens(entry.description)))
+                text_tokens = set(_tokens(entry.description)) | set(_param_tokens(entry.input_schema))
+                score = _score(wanted, set(_tokens(entry.path)), text_tokens)
                 if score or not wanted:
-                    rows.append((-score, len(rows), {
-                        "path": entry.path,
-                        "signature": entry.signature(max_params=8),
-                        "description": shown(entry.description),
-                        "policy": self._policy.decide(entry.path, None, entry.original_path).action,
-                    }))
+                    rows.append((-score, len(rows), entry))
         rows.sort(key=lambda item: (item[0], item[1]))  # best match first; without a query, the server's own order
-        return [item[2] for item in rows[:limit]], len(rows)
+        hits = [
+            self._hit(item[2], shown, describe) if isinstance(item[2], ToolEntry) else item[2]
+            for item in rows[:limit]
+        ]
+        return hits, len(rows)
 
     def _describe_helper(self, target: str) -> Dict[str, Any]:
         modules = {module["module"]: module for module in self._list_helpers()}
@@ -577,7 +655,7 @@ class Catalog:
             "UnknownTool", "helpers.%s has no function %r. It has: %s." % (name, function, ", ".join(f["name"] for f in module["functions"]) or "none")
         )
 
-    def describe(self, target: str) -> Dict[str, Any]:
+    def describe(self, target: str, compact: bool = False) -> Dict[str, Any]:
         target = str(target)
         if (target == "helpers" or target.startswith("helpers.")) and "helpers" not in self._connectors:
             return self._describe_helper(target)
@@ -611,37 +689,56 @@ class Catalog:
         signature = entry.signature()
         if len(signature) > self._schema_chars // 3:
             signature = entry.signature(max_params=40)
-        schema, cut = fit_schema(entry.input_schema, max(1000, self._schema_chars - len(signature) - len(description)))
         out: Dict[str, Any] = {
             "kind": "tool",
             "path": entry.path,
             "signature": signature,
-            "description": description,
-            "inputSchema": schema,
+            "description": _summary(description) if compact else description,
             "policy": decision.action,
         }
-        if cut:
-            # A schema of hundreds of kilobytes would not fit in a value, and
-            # the program would get an error instead of a description.
-            out["schemaTruncated"] = True
-            out["schemaChars"] = cut
-            out["schemaNote"] = "The schema was shortened to fit; the signature lists the parameters with their types."
+        if compact:
+            params = _compact_params(entry.input_schema)
+            if params:
+                out["params"] = params
+        else:
+            schema, cut = fit_schema(entry.input_schema, max(1000, self._schema_chars - len(signature) - len(description)))
+            out["inputSchema"] = schema
+            if cut:
+                # A schema of hundreds of kilobytes would not fit in a value, and
+                # the program would get an error instead of a description.
+                out["schemaTruncated"] = True
+                out["schemaChars"] = cut
+                out["schemaNote"] = "The schema was shortened to fit; the signature lists the parameters with their types."
         if self._policy.depends_on_args(entry.path, entry.original_path):
             # The decision above is for the tool alone. Saying so beats a
             # program that reads "allow" and is then denied for its arguments.
             out["policyDependsOnArguments"] = True
         if entry.output_schema is not None:
-            out["outputSchema"] = entry.output_schema
+            if not compact:
+                out["outputSchema"] = entry.output_schema
         elif self._cache is not None:
             seen = self._cache.load_shape(entry.path)
             if seen is not None:
                 out["lastResultShape"] = seen
-                out["lastResultNote"] = (
-                    "This tool publishes no result schema. The shape was seen in an earlier call (keys and types, "
-                    "no content). It is not a promise: check the result before you rely on a key."
-                )
+                if not compact:
+                    out["lastResultNote"] = (
+                        "This tool publishes no result schema. The shape was seen in an earlier call (keys and types, "
+                        "no content). It is not a promise: check the result before you rely on a key."
+                    )
         if entry.original != entry.name:
             out["originalName"] = entry.original
+        return out
+
+    def describe_many(self, targets: List[str], compact: bool = True) -> Dict[str, Any]:
+        """Describe several tools/namespaces in one call. Unknown entries
+        become error dicts under their own key rather than failing the batch."""
+        out: Dict[str, Any] = {}
+        for target in targets[:MAX_SEARCH_RESULTS]:
+            key = str(target)
+            try:
+                out[key] = self.describe(key, compact=compact)
+            except ToolFailure as exc:
+                out[key] = {"error": exc.to_dict()}
         return out
 
     def remember_result(self, entry: ToolEntry, value: Any) -> None:

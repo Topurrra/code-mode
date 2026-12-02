@@ -366,11 +366,35 @@ def cmd_cancel(runtime: Runtime, args: argparse.Namespace, as_json: bool) -> int
     return EXIT_RUNNING if payload.get("status") == "running" else code
 
 
+def _via_daemon(runtime: Runtime, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Send ``req`` through the local daemon, starting it if needed. Returns
+    None if the daemon could not be started so callers can fall back cleanly."""
+    from . import daemon
+
+    try:
+        daemon.start_daemon(runtime)
+        resp = daemon.daemon_request(runtime.home, req)
+    except (OSError, ValueError, CodemodeError):
+        return None
+    if not resp.get("ok"):
+        err = resp.get("error") or {}
+        exc = CodemodeError(err.get("message", "daemon error"), err.get("hint", ""))
+        exc.kind = err.get("type", "Error")
+        if isinstance(err.get("exit_code"), int):
+            exc.exit_code = err["exit_code"]
+        raise exc
+    return resp.get("payload")
+
+
 def cmd_run(runtime: Runtime, args: argparse.Namespace, as_json: bool) -> int:
     if args.interactive:
         _require_terminal(runtime, "run --interactive", launcher.command("run", "--interactive", "-f", "FILE"))
     code = _read_code(args)
     if args.check:
+        if getattr(args, "daemon", False):
+            res = _via_daemon(runtime, {"op": "check", "code": code})
+            if res is not None:
+                return _finish(res, as_json)
         return _finish(runtime.check(code), as_json)
     if args.detach:
         if args.interactive:
@@ -387,7 +411,14 @@ def cmd_run(runtime: Runtime, args: argparse.Namespace, as_json: bool) -> int:
         return _finish(started, as_json)
     approver = _tty_approver if args.interactive else None
     values, typed_text = _program_args(args)
-    payload = runtime.execute(code, args.session, approver=approver, args=values, reuse=args.reuse, args_text=typed_text)
+    payload = None
+    if getattr(args, "daemon", False) and not args.interactive:
+        payload = _via_daemon(runtime, {
+            "op": "run", "code": code, "session": args.session,
+            "args": values, "reuse": args.reuse, "args_text": typed_text,
+        })
+    if payload is None:
+        payload = runtime.execute(code, args.session, approver=approver, args=values, reuse=args.reuse, args_text=typed_text)
     if args.select and payload.get("executionId"):
         return _print_selected(runtime.get(payload["executionId"], select=args.select), as_json)
     return _finish(payload, as_json)
@@ -479,14 +510,25 @@ def cmd_show(runtime: Runtime, args: argparse.Namespace, as_json: bool) -> int:
 def cmd_search(runtime: Runtime, args: argparse.Namespace, as_json: bool) -> int:
     from .errors import NotFoundError, ToolFailure
 
-    try:
-        hits, total = runtime.catalog.search_with_total(args.query, args.limit, args.namespace, args.full)
-    except ToolFailure as failure:  # only with --namespace: one that does not exist, or whose server does not answer
-        if failure.kind == "UnknownTool":
-            raise NotFoundError(failure.message, failure.hint)
-        error = CodemodeError(failure.message, failure.hint)
-        error.kind = failure.kind
-        raise error
+    res = None
+    if getattr(args, "daemon", False):
+        res = _via_daemon(runtime, {
+            "op": "search", "query": args.query, "limit": args.limit,
+            "namespace": args.namespace, "full": args.full, "describe": bool(getattr(args, "describe", False)),
+        })
+    if res is not None:
+        hits, total = res["hits"], res["total"]
+    else:
+        try:
+            hits, total = runtime.catalog.search_with_total(
+                args.query, args.limit, args.namespace, args.full, describe=bool(getattr(args, "describe", False))
+            )
+        except ToolFailure as failure:  # only with --namespace: one that does not exist, or whose server does not answer
+            if failure.kind == "UnknownTool":
+                raise NotFoundError(failure.message, failure.hint)
+            error = CodemodeError(failure.message, failure.hint)
+            error.kind = failure.kind
+            raise error
     if as_json:
         _print_json(hits)
     else:
@@ -503,10 +545,15 @@ def cmd_search(runtime: Runtime, args: argparse.Namespace, as_json: bool) -> int
 def cmd_describe(runtime: Runtime, args: argparse.Namespace, as_json: bool) -> int:
     from .errors import NotFoundError, ToolFailure
 
-    try:
-        detail = runtime.describe(args.target)
-    except ToolFailure as failure:
-        raise NotFoundError(failure.message, failure.hint)
+    compact = bool(getattr(args, "compact", False))
+    detail = None
+    if getattr(args, "daemon", False):
+        detail = _via_daemon(runtime, {"op": "describe", "target": args.target, "compact": compact})
+    if detail is None:
+        try:
+            detail = runtime.describe(args.target, compact=compact)
+        except ToolFailure as failure:
+            raise NotFoundError(failure.message, failure.hint)
     _print_json(detail) if as_json else _out(pretty(detail))
     return EXIT_OK
 
@@ -660,6 +707,89 @@ def cmd_snippet(runtime: Runtime, args: argparse.Namespace, as_json: bool) -> in
     return EXIT_OK
 
 
+def cmd_daemon(runtime: Runtime, args: argparse.Namespace, as_json: bool) -> int:
+    from . import daemon
+
+    action = args.action
+    if action == "run":
+        daemon.serve_daemon(runtime, idle_s=args.idle_s)
+        return EXIT_OK
+    if action == "start":
+        res = daemon.start_daemon(runtime, idle_s=args.idle_s)
+    elif action == "stop":
+        res = daemon.daemon_stop(runtime.home)
+    else:
+        res = daemon.daemon_status(runtime.home)
+    if as_json:
+        _print_json(res)
+    else:
+        if action == "status":
+            _out("running (pid %s, port %s, idle %ss)" % (res.get("pid"), res.get("port"), res.get("idleS")) if res.get("running") else "not running")
+        else:
+            _out(pretty(res))
+    return EXIT_OK
+
+
+def cmd_bench(runtime: Runtime, args: argparse.Namespace, as_json: bool) -> int:
+    import tempfile
+    import time
+    from .config import DEMO_CONFIG, config_from_dict
+
+    with tempfile.TemporaryDirectory() as td:
+        bench_rt = Runtime(config_from_dict(DEMO_CONFIG, "built-in demo config", {}), Path(td))
+        try:
+            t0 = time.perf_counter()
+            bench_rt.execute("1 + 1")
+            cold_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+            bench_rt.executor.set_warm_pool(True)
+            time.sleep(0.25)  # allow first standby to finish warming
+            warm_runs = []
+            for _ in range(5):
+                t0 = time.perf_counter()
+                bench_rt.execute("1 + 1")
+                warm_runs.append((time.perf_counter() - t0) * 1000)
+                time.sleep(0.1)
+            warm_ms = round(sum(warm_runs) / len(warm_runs), 1)
+
+            t0 = time.perf_counter()
+            par = bench_rt.execute('notes = tools.demo.list_notes(); len(parallel([("demo.read_note", {"id": n["id"]}) for n in notes]))')
+            parallel_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+            t0 = time.perf_counter()
+            bench_rt.check('notes = tools.demo.list_notes(); len(notes)')
+            check_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+            desc_full = len(json.dumps(bench_rt.describe("demo.read_note"), ensure_ascii=True))
+            desc_compact = len(json.dumps(bench_rt.describe("demo.read_note", compact=True), ensure_ascii=True))
+            prompt_chars = len(bench_rt.tool_description())
+
+            report = {
+                "coldExecuteMs": cold_ms,
+                "warmExecuteAvgMs": warm_ms,
+                "parallel10NotesMs": parallel_ms,
+                "parallelToolResultBytesKept": par.get("stats", {}).get("toolResultBytes", 0),
+                "checkAstMs": check_ms,
+                "describeFullChars": desc_full,
+                "describeCompactChars": desc_compact,
+                "toolDescriptionChars": prompt_chars,
+            }
+        finally:
+            bench_rt.close()
+
+    if as_json:
+        _print_json(report)
+    else:
+        _out("codemode bench (built-in demo):")
+        _out("  cold execute(1+1):          %.1f ms" % report["coldExecuteMs"])
+        _out("  warm-pool execute(1+1) avg: %.1f ms" % report["warmExecuteAvgMs"])
+        _out("  parallel(10 reads):         %.1f ms  (%d B kept in sandbox)" % (report["parallel10NotesMs"], report["parallelToolResultBytesKept"]))
+        _out("  in-process check():         %.2f ms" % report["checkAstMs"])
+        _out("  describe full vs compact:   %d vs %d chars" % (report["describeFullChars"], report["describeCompactChars"]))
+        _out("  static tool_description:    %d chars" % report["toolDescriptionChars"])
+    return EXIT_OK
+
+
 COMMANDS: Dict[str, Callable[[Runtime, argparse.Namespace, bool], int]] = {
     "run": cmd_run,
     "_worker": cmd_worker,
@@ -681,6 +811,8 @@ COMMANDS: Dict[str, Callable[[Runtime, argparse.Namespace, bool], int]] = {
     "serve": cmd_serve,
     "agent": cmd_agent,
     "snippet": cmd_snippet,
+    "daemon": cmd_daemon,
+    "bench": cmd_bench,
 }
 
 
@@ -749,6 +881,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reuse", metavar="EXECUTION_ID",
                    help="take results from this earlier execution for as long as the program makes the same requests in the "
                         "same order; use it to continue a fixed program without repeating the calls that worked")
+    p.add_argument("--daemon", action="store_true",
+                   help="run through a local idle-timeout daemon (keeps servers and a warm sandbox alive across CLI calls)")
 
     p = add("wait", "wait for a running execution to stop, then show its outcome (exit 6 if it is still running)")
     p.add_argument("id", help="execution id, a unique prefix, or 'last'")
@@ -807,9 +941,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="only the tools of this namespace (or helpers); with no query, everything that server offers")
     p.add_argument("--full", action="store_true",
                    help="whole descriptions, as describe gives them, in place of one line each")
+    p.add_argument("--describe", action="store_true", help="include compact parameter stubs and lastResultShape")
+    p.add_argument("--daemon", action="store_true", help="run through the local daemon")
 
     p = add("describe", "describe a tool, a namespace or snippet:NAME")
     p.add_argument("target")
+    p.add_argument("--compact", action="store_true", help="return compact parameter stubs instead of raw JSON Schema")
+    p.add_argument("--daemon", action="store_true", help="run through the local daemon")
 
     p = add("init", "set this project up: write codemode.json from its MCP server list, check the servers, update .gitignore")
     p.add_argument("--from", dest="source", metavar="FILE", help="the MCP server list to read (default: .mcp.json, or mcp.json in a dot-folder of the project)")
@@ -845,6 +983,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name", nargs="?")
     p.add_argument("--from", dest="source", metavar="EXECUTION_ID", help="the completed execution to promote")
     p.add_argument("--description", default="")
+
+    p = add("daemon", "manage the optional local idle-timeout daemon for fast CLI calls")
+    p.add_argument("action", choices=["start", "stop", "status", "run"])
+    p.add_argument("--idle-s", type=float, default=300.0, help="shut down after this many idle seconds (default 300)")
+
+    add("bench", "run a quick self-contained latency and payload benchmark")
     return parser
 
 

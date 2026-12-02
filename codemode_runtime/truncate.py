@@ -40,14 +40,50 @@ def budget_result(value: Any, budget: int) -> Tuple[Any, bool, int]:
     """Return (shown, truncated, total_chars) for a result value.
 
     Under budget the value passes through untouched. Over budget the caller
-    gets a string preview of the JSON text, flagged as truncated: never a
-    partial structure that still looks like the value.
+    gets a string preview flagged as truncated: for lists and dicts with a
+    reasonable budget (>= 80 chars), complete leading items/entries are
+    shown cleanly instead of cutting JSON mid-token.
     """
+    budget = max(0, int(budget))
     text = json.dumps(value, ensure_ascii=True)
-    if len(text) <= max(0, int(budget)):
-        return value, False, len(text)
+    total = len(text)
+    if total <= budget:
+        return value, False, total
+    if budget >= 80:
+        if isinstance(value, list) and value:
+            kept: List[str] = []
+            used = 2  # []
+            for item in value:
+                chunk = json.dumps(item, ensure_ascii=True)
+                sep = 2 if kept else 0
+                if used + sep + len(chunk) > budget:
+                    break
+                kept.append(chunk)
+                used += sep + len(chunk)
+            if kept:
+                body = "[" + ", ".join(kept) + "]"
+                note = "\n[... %d of %d items shown; %d chars dropped ...]\n" % (len(kept), len(value), total - len(body))
+                return body + note, True, total
+        elif isinstance(value, dict) and value:
+            kept_kv: List[str] = []
+            used = 2  # {}
+            for k, v in value.items():
+                k_json = json.dumps(str(k), ensure_ascii=True)
+                v_json = json.dumps(v, ensure_ascii=True)
+                if len(v_json) > budget // 2:
+                    v_json = json.dumps({"$shape": shape_of(v, depth=2, keys=8)}, ensure_ascii=True)
+                entry = "%s: %s" % (k_json, v_json)
+                sep = 2 if kept_kv else 0
+                if used + sep + len(entry) > budget:
+                    break
+                kept_kv.append(entry)
+                used += sep + len(entry)
+            if kept_kv:
+                body = "{" + ", ".join(kept_kv) + "}"
+                note = "\n[... %d of %d keys shown; %d chars dropped ...]\n" % (len(kept_kv), len(value), total - len(body))
+                return body + note, True, total
     preview, _ = truncate_text(text, budget, keep="head")
-    return preview, True, len(text)
+    return preview, True, total
 
 
 def shape_of(value: Any, depth: int = 3, keys: int = 12) -> Any:

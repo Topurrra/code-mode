@@ -782,3 +782,23 @@ Each item has an ID that the tests quote.
 - **X15** An MCP client cancels a running execution.
 - **X16** The model endpoint returns an error, or a tool call with malformed
   arguments.
+
+## Performance & token-efficiency extensions (`test_pure_logic.py`, `test_isolated.py`)
+
+- **P20** A pre-warmed sandbox standby process must never leak state, variables, or
+  workdirs across executions, and closing the executor must terminate any parked
+  standby process cleanly on Windows and POSIX.
+- **P21** An HTTP/1.1 keep-alive connection pool must reuse open sockets across
+  requests to the same origin, recover cleanly when the server closes an idle
+  keep-alive socket before a subsequent request, and never automatically follow
+  3xx redirects.
+- **P22** Large `state` keys (>8 KB) omitted from the initial `run` frame must be
+  preserved when untouched, loaded deterministically through a recorded `state_get`
+  frame on first access, and pass `verify()` replay identically.
+- **P23** Batch `describe([...])` and `search(..., describe=True)` must replay
+  deterministically without re-reading changed schemas, and compact tool stubs
+  must omit raw `inputSchema` boilerplate while keeping signature, params, and
+  `lastResultShape`.
+- **P24** The optional local idle-timeout daemon must reject unauthenticated
+  requests, serve `run` / `search` / `describe` / `check` across calls, and exit
+  cleanly on `stop` or idle timeout while removing its info file.
