@@ -842,3 +842,15 @@ Each item has an ID that the tests quote.
 - **P37** `compact_results: true` must losslessly encode homogeneous lists of
   dicts as `{"$cols": [...], "$rows": [...]}` when shorter than the row list,
   while `compact_results: false` (default) and `--full` keep raw values.
+- **P38** Per-executor `max_frame_bytes` must scale with `limits.max_value_bytes`
+  (covering parked warm standbys), and `describe_many` must flag `_truncated`
+  when targets exceed `MAX_SEARCH_RESULTS`.
+- **P39** `llm_agent._chat` must block 3xx redirects without forwarding
+  `Authorization`, and `McpSseConnector` must refuse cross-origin `endpoint`
+  events.
+- **P40** `HttpConnectionPool` must detect and discard already-closed idle
+  keep-alive sockets before reusing them for non-idempotent methods (`POST`,
+  `DELETE`).
+- **P41** `daemon_stop` must refuse to stop a daemon while an op is actively
+  running (unless `force=True`), and `start_daemon` must fail safely instead of
+  killing a busy daemon when config changed.

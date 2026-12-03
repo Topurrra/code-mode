@@ -856,6 +856,12 @@ class Catalog:
                 out[key] = self.describe(key, compact=compact)
             except ToolFailure as exc:
                 out[key] = {"error": exc.to_dict()}
+        if len(targets) > MAX_SEARCH_RESULTS:
+            out["_truncated"] = {
+                "shown": MAX_SEARCH_RESULTS,
+                "total": len(targets),
+                "omitted": len(targets) - MAX_SEARCH_RESULTS,
+            }
         return out
 
     def remember_result(

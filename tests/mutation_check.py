@@ -414,7 +414,7 @@ MUTANTS += [
     ("http pool: 3xx redirect is not blocked", "codemode_runtime/connectors/http_pool.py",
      "if error_threshold and resp.status >= error_threshold:", "if False:", UNIT),
     ("http pool: retries non-idempotent POST on dropped connection", "codemode_runtime/connectors/http_pool.py",
-     "if reused and attempt == 1 and method.upper() in _SAFE_RETRY_METHODS:",
+     "if reused and attempt == 1 and safe_retry:",
      "if reused and attempt == 1:", UNIT),
     ("mcp http: proxy path follows redirects", "codemode_runtime/connectors/mcp_http.py",
      "response: Any = _NO_REDIRECT_OPENER.open(request, timeout=max(0.1, timeout))",
@@ -445,6 +445,13 @@ MUTANTS += [
     ("compact_results: columnar encoding is skipped", "codemode_runtime/truncate.py",
      "    if comp_len < raw_len:\n        return cand, True",
      "    if False:\n        return cand, True", UNIT),
+    ("llm agent: follows 3xx redirect with API key", "codemode_runtime/llm_agent.py",
+     "with _NO_REDIRECT_OPENER.open(request, timeout=float(llm.get(\"timeout_s\", 120))) as response:",
+     "with urllib.request.urlopen(request, timeout=float(llm.get(\"timeout_s\", 120))) as response:", UNIT),
+    ("mcp sse: accepts cross-origin endpoint event", "codemode_runtime/connectors/mcp_http.py",
+     "if _same_origin(self._url, candidate):", "if True:", UNIT),
+    ("describe_many: silently drops targets past cap", "codemode_runtime/catalog.py",
+     "        if len(targets) > MAX_SEARCH_RESULTS:", "        if False:", UNIT),
 ]
 
 

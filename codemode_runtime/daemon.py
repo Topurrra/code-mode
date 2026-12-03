@@ -147,12 +147,17 @@ def daemon_status(home: Path) -> Dict[str, Any]:
     return {"running": False}
 
 
-def daemon_stop(home: Path) -> Dict[str, Any]:
+def daemon_stop(home: Path, force: bool = False) -> Dict[str, Any]:
     info = read_info(home)
     if info is None:
         return {"stopped": False, "reason": "not running"}
+    req: Dict[str, Any] = {"op": "stop"}
+    if force:
+        req["force"] = True
     try:
-        daemon_request(home, {"op": "stop"}, timeout_s=3.0)
+        resp = daemon_request(home, req, timeout_s=3.0)
+        if resp.get("ok") and isinstance(resp.get("payload"), dict) and resp["payload"].get("stopped") is False:
+            return dict(resp["payload"])
     except (OSError, ValueError):
         pass
     deadline = time.monotonic() + 3.0
@@ -170,7 +175,11 @@ def start_daemon(runtime: Runtime, idle_s: float = 300.0) -> Dict[str, Any]:
         info = read_info(runtime.home)
         if info is not None and info.get("config_stamp") == config_stamp(runtime.config.path):
             return status
-        daemon_stop(runtime.home)
+        stop_res = daemon_stop(runtime.home)
+        if stop_res.get("running"):
+            raise UsageError(
+                "daemon is busy with %d running op(s); cannot restart for config change" % stop_res["running"]
+            )
     package = os.path.dirname(os.path.abspath(__file__))
     argv = [sys.executable, os.path.join(package, "__main__.py")]
     if runtime.config.path is not None:
@@ -189,11 +198,24 @@ def start_daemon(runtime: Runtime, idle_s: float = 300.0) -> Dict[str, Any]:
     raise UsageError("daemon did not become ready within 5s", hint="Check %s for details." % log_path)
 
 
-def _handle_op(runtime: Runtime, req: Dict[str, Any], stop_event: threading.Event, started: float) -> Dict[str, Any]:
+def _handle_op(
+    runtime: Runtime,
+    req: Dict[str, Any],
+    stop_event: threading.Event,
+    started: float,
+    activity: Optional[Dict[str, Any]] = None,
+    state_lock: Optional[threading.Lock] = None,
+) -> Dict[str, Any]:
     op = req.get("op")
     if op == "ping":
         return {"pid": os.getpid(), "uptimeS": round(time.monotonic() - started, 2)}
     if op == "stop":
+        running_ops = 0
+        if activity is not None and state_lock is not None:
+            with state_lock:
+                running_ops = int(activity.get("ops", 0))
+        if running_ops > 0 and not req.get("force"):
+            return {"stopped": False, "running": running_ops}
         stop_event.set()
         return {"stopped": True, "pid": os.getpid()}
     if op == "run":
@@ -229,7 +251,7 @@ def serve_daemon(runtime: Runtime, idle_s: float = 300.0) -> None:
     token = secrets.token_hex(24)
     stop_event = threading.Event()
     state_lock = threading.Lock()
-    activity = {"last": started, "active": 0}
+    activity = {"last": started, "active": 0, "ops": 0}
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     if not procutil.IS_WINDOWS:
@@ -277,8 +299,12 @@ def serve_daemon(runtime: Runtime, idle_s: float = 300.0) -> None:
             if not isinstance(req, dict) or not hmac.compare_digest(str(req.get("token", "")), token):
                 conn.sendall(dumps_line({"ok": False, "error": {"type": "Unauthorized", "message": "invalid daemon token"}}))
                 return
+            tracked_op = req.get("op") not in ("ping", "stop")
+            if tracked_op:
+                with state_lock:
+                    activity["ops"] += 1
             try:
-                payload = _handle_op(runtime, req, stop_event, started)
+                payload = _handle_op(runtime, req, stop_event, started, activity=activity, state_lock=state_lock)
                 conn.sendall(dumps_line({"ok": True, "payload": payload}))
             except ToolFailure as failure:
                 err = failure.to_dict()
@@ -291,6 +317,10 @@ def serve_daemon(runtime: Runtime, idle_s: float = 300.0) -> None:
                 conn.sendall(dumps_line({"ok": False, "error": err}))
             except Exception as exc:
                 conn.sendall(dumps_line({"ok": False, "error": {"type": "InternalError", "message": "%s: %s" % (type(exc).__name__, exc)}}))
+            finally:
+                if tracked_op:
+                    with state_lock:
+                        activity["ops"] = max(0, activity["ops"] - 1)
         except OSError:
             pass
         finally:

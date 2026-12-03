@@ -1013,6 +1013,18 @@ class CommandTools(unittest.TestCase):
         self.assertFalse(short_changed)
         self.assertEqual(short_out, [{"a": 1, "b": 2}])
 
+    def test_P38_describe_many_truncation_notice(self):
+        from codemode_runtime.catalog import Catalog, MAX_SEARCH_RESULTS
+        from codemode_runtime.policy import Policy
+
+        cat = Catalog({}, Policy(), lambda: [])
+        many = cat.describe_many(["missing.%d" % i for i in range(MAX_SEARCH_RESULTS + 5)])
+        self.assertEqual(many.get("_truncated"), {
+            "shown": MAX_SEARCH_RESULTS,
+            "total": MAX_SEARCH_RESULTS + 5,
+            "omitted": 5,
+        })
+
 
 class HttpApiTools(unittest.TestCase):
     BASE = "https://api.example.com/v1"

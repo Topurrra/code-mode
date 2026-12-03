@@ -31,6 +31,16 @@ _SYSTEM = (
     "Do as much as you can in each program. When the task is done, answer in plain text "
     "without calling the tool, and state any assumption you made."
 )
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Do not follow 3xx redirects when sending model credentials."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
 _PARAMETERS = {
     "type": "object",
     "properties": {
@@ -76,7 +86,7 @@ def _chat(llm: Dict[str, Any], messages: List[Dict[str, Any]], tools: List[Dict[
     for attempt in range(_MAX_RETRIES + 1):
         request = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=float(llm.get("timeout_s", 120))) as response:
+            with _NO_REDIRECT_OPENER.open(request, timeout=float(llm.get("timeout_s", 120))) as response:
                 text = response.read().decode("utf-8", "replace")
             try:
                 data = json.loads(text)

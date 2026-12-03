@@ -54,6 +54,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+def _same_origin(url_a: str, url_b: str) -> bool:
+    a = urllib.parse.urlsplit(url_a)
+    b = urllib.parse.urlsplit(url_b)
+    sa, sb = a.scheme.lower(), b.scheme.lower()
+    if sa != sb or sa not in ("http", "https"):
+        return False
+    pa = a.port or (443 if sa == "https" else 80)
+    pb = b.port or (443 if sb == "https" else 80)
+    return (a.hostname or "").lower() == (b.hostname or "").lower() and pa == pb
+
+
 def iter_sse(lines: Iterator[bytes]) -> Iterator[Tuple[str, str]]:
     """Parse a ``text/event-stream`` into (event name, data) pairs.
 
@@ -354,6 +365,12 @@ class McpSseConnector(_HttpBase):
                 "MCP server %r opened an event stream but never said where to send messages (no endpoint event)" % self.name,
                 'If the server speaks streamable HTTP, use "type": "mcp-http" for it.',
             )
+        if not self._post_url:
+            self.close()
+            raise ToolFailure(
+                "ConnectorUnavailable",
+                "MCP server %r sent a cross-origin or invalid endpoint event" % self.name,
+            )
         try:
             self._handshake()
         except ToolFailure as exc:
@@ -373,7 +390,12 @@ class McpSseConnector(_HttpBase):
 
         for event, data in iter_sse(lines()):
             if event == "endpoint":
-                self._post_url = urllib.parse.urljoin(self._url, data.strip())
+                candidate = urllib.parse.urljoin(self._url, data.strip())
+                if _same_origin(self._url, candidate):
+                    self._post_url = candidate
+                else:
+                    self._post_url = None
+                    box.note_noise(("refused cross-origin endpoint %s" % candidate).encode("utf-8", "replace"))
                 self._endpoint.set()
                 continue
             try:

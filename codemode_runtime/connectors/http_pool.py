@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import http.client
 import io
+import select
 import threading
 import time
 import urllib.error
@@ -18,6 +19,17 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 _SAFE_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _socket_closed(conn: http.client.HTTPConnection) -> bool:
+    sock = conn.sock
+    if sock is None:
+        return True
+    try:
+        readable, _, _ = select.select([sock], [], [], 0.0)
+        return bool(readable)
+    except (OSError, ValueError):
+        return True
 
 
 class PooledResponse:
@@ -106,7 +118,7 @@ class HttpConnectionPool:
         proxies = urllib.request.getproxies()
         return bool(proxies.get(scheme) or proxies.get("all"))
 
-    def _get(self, key: Tuple[str, str, int], timeout: float) -> Tuple[http.client.HTTPConnection, bool]:
+    def _get(self, key: Tuple[str, str, int], timeout: float, check_alive: bool = False) -> Tuple[http.client.HTTPConnection, bool]:
         scheme, host, port = key
         now = time.monotonic()
         stale: List[http.client.HTTPConnection] = []
@@ -115,7 +127,7 @@ class HttpConnectionPool:
             bucket = self._idle.get(key)
             while bucket:
                 conn, returned_at = bucket.pop()
-                if now - returned_at > self._idle_ttl or self._closed:
+                if now - returned_at > self._idle_ttl or self._closed or (check_alive and _socket_closed(conn)):
                     stale.append(conn)
                     continue
                 chosen = conn
@@ -169,8 +181,9 @@ class HttpConnectionPool:
         req_headers = dict(headers)
         req_headers.setdefault("Connection", "keep-alive")
 
+        safe_retry = method.upper() in _SAFE_RETRY_METHODS
         for attempt in (1, 2):
-            conn, reused = self._get(key, timeout)
+            conn, reused = self._get(key, timeout, check_alive=not safe_retry)
             try:
                 conn.request(method, target, body=body, headers=req_headers)
                 resp = conn.getresponse()
@@ -179,7 +192,7 @@ class HttpConnectionPool:
                     conn.close()
                 except Exception:
                     pass
-                if reused and attempt == 1 and method.upper() in _SAFE_RETRY_METHODS:
+                if reused and attempt == 1 and safe_retry:
                     continue
                 raise urllib.error.URLError(exc)
             except ValueError:

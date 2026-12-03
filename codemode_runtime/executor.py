@@ -60,9 +60,10 @@ class SandboxProtocolError(Exception):
 class SandboxProcess:
     """One running sandbox. Frames in and out; nothing else."""
 
-    def __init__(self, popen: subprocess.Popen, workdir: Optional[str]) -> None:
+    def __init__(self, popen: subprocess.Popen, workdir: Optional[str], max_frame_bytes: int = MAX_FRAME_BYTES) -> None:
         self._popen = popen
         self._workdir = workdir
+        self._max_frame_bytes = max(1024, int(max_frame_bytes))
         self._frames: "queue.Queue[Any]" = queue.Queue()
         self._outbox: "queue.Queue[Optional[bytes]]" = queue.Queue()
         self._stderr = bytearray()
@@ -96,12 +97,12 @@ class SandboxProcess:
         stream = self._popen.stdout
         assert stream is not None
         while True:
-            line = stream.readline(MAX_FRAME_BYTES + 1)
+            line = stream.readline(self._max_frame_bytes + 1)
             if not line:
                 self._frames.put(SandboxEOF())
                 return
-            if len(line) > MAX_FRAME_BYTES and not line.endswith(b"\n"):
-                self._frames.put(SandboxProtocolError("a frame exceeded %d bytes" % MAX_FRAME_BYTES))
+            if len(line) > self._max_frame_bytes and not line.endswith(b"\n"):
+                self._frames.put(SandboxProtocolError("a frame exceeded %d bytes" % self._max_frame_bytes))
                 return
             try:
                 frame = json.loads(line)
@@ -191,11 +192,13 @@ class SubprocessExecutor:
         env_passthrough: Optional[List[str]] = None,
         warm_pool: bool = False,
         warm_pool_size: int = 1,
+        max_frame_bytes: Optional[int] = None,
     ) -> None:
         self._command = command
         self._passthrough = list(env_passthrough or [])
         self._warm_pool = bool(warm_pool)
         self._warm_pool_size = max(1, min(8, int(warm_pool_size)))
+        self._max_frame_bytes = max(MAX_FRAME_BYTES, int(max_frame_bytes)) if max_frame_bytes else MAX_FRAME_BYTES
         self._lock = threading.Lock()
         self._standbys: List[SandboxProcess] = []
         self._warming = 0
@@ -322,4 +325,4 @@ class SubprocessExecutor:
         except OSError:
             shutil.rmtree(workdir, ignore_errors=True)
             raise
-        return SandboxProcess(popen, workdir)
+        return SandboxProcess(popen, workdir, max_frame_bytes=self._max_frame_bytes)

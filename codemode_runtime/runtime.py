@@ -64,8 +64,12 @@ class Runtime:
         self.store = ExecutionStore(self.home)
         self.sessions = SessionStore(self.home)
         self.snippets = SnippetStore(self.home)
+        frame_bytes = max(16 * 1024 * 1024, int(config.limits["max_value_bytes"]) * 2 + 1024 * 1024)
         self.executor = SubprocessExecutor(
-            config.executor_command, config.executor_env_passthrough, warm_pool_size=config.executor_warm_pool_size
+            config.executor_command,
+            config.executor_env_passthrough,
+            warm_pool_size=config.executor_warm_pool_size,
+            max_frame_bytes=frame_bytes,
         )
         self.surface = "cli"  # "mcp" when served over MCP: hints then name the tool, not a command
         self._catalog: Optional[Catalog] = None

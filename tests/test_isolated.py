@@ -50,6 +50,27 @@ def dead_pid() -> int:
     return proc.pid
 
 
+def _read_http_request(sock_conn: Any) -> bytes:
+    """Read HTTP headers and any Content-Length body before closing a test socket."""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock_conn.recv(4096)
+        if not chunk:
+            return buf
+        buf += chunk
+    hdr, _, rest = buf.partition(b"\r\n\r\n")
+    cl = 0
+    for hline in hdr.split(b"\r\n"):
+        if hline.lower().startswith(b"content-length:"):
+            cl = int(hline.split(b":", 1)[1].strip())
+    while len(rest) < cl:
+        chunk = sock_conn.recv(4096)
+        if not chunk:
+            break
+        rest += chunk
+    return hdr
+
+
 class Temp(unittest.TestCase):
     def setUp(self) -> None:
         self.home = Path(tempfile.mkdtemp(prefix="codemode-isolated-"))
@@ -856,37 +877,18 @@ many = describe(["demo.list_notes", "demo.read_note", "demo.nope"])
             srv.settimeout(5.0)
             port = srv.getsockname()[1]
 
-            def read_req(sock_conn: Any) -> bytes:
-                buf = b""
-                while b"\r\n\r\n" not in buf:
-                    chunk = sock_conn.recv(4096)
-                    if not chunk:
-                        return buf
-                    buf += chunk
-                hdr, _, rest = buf.partition(b"\r\n\r\n")
-                cl = 0
-                for hline in hdr.split(b"\r\n"):
-                    if hline.lower().startswith(b"content-length:"):
-                        cl = int(hline.split(b":", 1)[1].strip())
-                while len(rest) < cl:
-                    chunk = sock_conn.recv(4096)
-                    if not chunk:
-                        break
-                    rest += chunk
-                return hdr
-
             def serve() -> None:
                 try:
                     # Conn 1: serve warm request, then read 2nd request completely and drop without replying.
                     c1, _ = srv.accept()
                     with c1:
                         c1.settimeout(2.0)
-                        req1 = read_req(c1)
+                        req1 = _read_http_request(c1)
                         if req1:
                             hits.append("warm:" + req1.decode("ascii", "replace").splitlines()[0])
                             c1.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                         try:
-                            req2 = read_req(c1)
+                            req2 = _read_http_request(c1)
                             if req2:
                                 hits.append("drop:" + req2.decode("ascii", "replace").splitlines()[0])
                         except OSError:
@@ -899,7 +901,7 @@ many = describe(["demo.list_notes", "demo.read_note", "demo.nope"])
                         return
                     with c2:
                         c2.settimeout(2.0)
-                        req3 = read_req(c2)
+                        req3 = _read_http_request(c2)
                         if req3:
                             hits.append("retry:" + req3.decode("ascii", "replace").splitlines()[0])
                             c2.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nretry")
@@ -1350,6 +1352,168 @@ except ToolError:
         reconstructed = [dict(zip(packed["$cols"], row)) for row in packed["$rows"]]
         full = runtime.get(res["executionId"], full=True)["result"]
         self.assertEqual(reconstructed, full)
+
+    def test_P38_executor_max_frame_bytes_scales_with_max_value_bytes(self):
+        cfg = config_from_dict({
+            "connectors": {"demo": {"type": "demo"}},
+            "limits": {"max_value_bytes": 20_000_000},
+        }, "test")
+        rt = Runtime(cfg, self.home, agent="test")
+        self.addCleanup(rt.close)
+        self.assertGreaterEqual(rt.executor._max_frame_bytes, 40_000_000)
+
+    def test_P39_llm_agent_blocks_redirects_and_sse_blocks_cross_origin(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from codemode_runtime import llm_agent
+        from codemode_runtime.connectors.mcp_http import McpSseConnector
+
+        secret_hits: List[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/sse":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(b"event: endpoint\ndata: http://evil.example/post\n\n")
+                    self.wfile.flush()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                if self.path.endswith("/chat/completions"):
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:%d/secret" % self.server.server_port)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/secret":
+                    secret_hits.append(self.headers.get("Authorization") or "")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "15")
+                self.end_headers()
+                self.wfile.write(b'{"choices":[{}]}')
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_port
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        base = "http://127.0.0.1:%d" % port
+        with self.assertRaises(llm_agent.ModelEndpointError) as ctx_llm:
+            llm_agent._chat({"base_url": base, "model": "test-model", "api_key": "sk-top-secret", "timeout_s": 2.0}, [{"role": "user", "content": "hi"}], "{}")
+        self.assertIn("302", ctx_llm.exception.message)
+        self.assertEqual(secret_hits, [])
+
+        sse = McpSseConnector("s", {"type": "mcp-sse", "url": base + "/sse"}, 2.0)
+        self.addCleanup(sse.close)
+        with self.assertRaises(ToolFailure) as ctx_sse:
+            sse.list_tools()
+        self.assertIn("cross-origin", ctx_sse.exception.message.lower())
+
+    def test_P40_http_pool_discards_closed_idle_socket_before_post(self):
+        import select as _select
+        import socket as _sock
+        from codemode_runtime.connectors.http_pool import HttpConnectionPool
+
+        srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv.settimeout(5.0)
+        port = srv.getsockname()[1]
+        c1_closed = threading.Event()
+
+        def serve() -> None:
+            try:
+                c1, _ = srv.accept()
+                with c1:
+                    _read_http_request(c1)
+                    c1.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                c1_closed.set()
+                c2, _ = srv.accept()
+                with c2:
+                    _read_http_request(c2)
+                    c2.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ncreated")
+            finally:
+                srv.close()
+
+        th = threading.Thread(target=serve, daemon=True)
+        th.start()
+        pool = HttpConnectionPool()
+        try:
+            with pool.open("GET", "http://127.0.0.1:%d/warm" % port, {}, None, 2.0) as r1:
+                self.assertEqual(r1.read(), b"ok")
+            self.assertTrue(c1_closed.wait(2.0))
+            idle_bucket = next(iter(pool._idle.values()), [])
+            if idle_bucket:
+                _select.select([idle_bucket[0][0].sock], [], [], 2.0)
+            with pool.open("POST", "http://127.0.0.1:%d/create" % port, {}, b"{}", 2.0) as r2:
+                self.assertEqual(r2.read(), b"created")
+        finally:
+            pool.close()
+            th.join(timeout=5.0)
+
+    def test_P41_daemon_refuses_stop_while_busy(self):
+        from codemode_runtime import daemon
+
+        marker = self.home / "started.flag"
+        release_flag = self.home / "release.flag"
+        wait_script = (
+            "import pathlib, sys, time\n"
+            "pathlib.Path(sys.argv[1]).write_text('1')\n"
+            "dl = time.monotonic() + 5.0\n"
+            "while not pathlib.Path(sys.argv[2]).exists() and time.monotonic() < dl:\n"
+            "    time.sleep(0.02)\n"
+            "print('done')\n"
+        )
+        cfg = config_from_dict({
+            "connectors": {
+                "ci": {
+                    "type": "commands",
+                    "tools": {"hold": {"command": [sys.executable, "-c", wait_script, str(marker), str(release_flag)]}},
+                }
+            },
+            "policy": {"default": "allow"},
+        }, "test")
+        rt = Runtime(cfg, self.home, agent="test")
+        t_srv = threading.Thread(target=daemon.serve_daemon, args=(rt, 15.0), daemon=True)
+        t_srv.start()
+        self.addCleanup(lambda: (release_flag.write_text("1"), daemon.daemon_stop(self.home, force=True)))
+
+        dl = time.monotonic() + 5.0
+        while time.monotonic() < dl and not daemon.daemon_status(self.home).get("running"):
+            time.sleep(0.02)
+
+        op_result: List[dict] = []
+        t_op = threading.Thread(target=lambda: op_result.append(daemon.daemon_request(self.home, {"op": "run", "code": "tools.ci.hold()['ok']"})), daemon=True)
+        t_op.start()
+
+        dl = time.monotonic() + 5.0
+        while not marker.exists() and time.monotonic() < dl:
+            time.sleep(0.02)
+        self.assertTrue(marker.exists())
+
+        busy_stop = daemon.daemon_stop(self.home)
+        self.assertEqual(busy_stop.get("stopped"), False, busy_stop)
+        self.assertGreaterEqual(int(busy_stop.get("running", 0)), 1)
+
+        release_flag.write_text("1")
+        t_op.join(timeout=5.0)
+        self.assertTrue(op_result and op_result[0].get("ok"), op_result)
+
+        idle_stop = daemon.daemon_stop(self.home)
+        self.assertEqual(idle_stop.get("stopped"), True, idle_stop)
+        t_srv.join(timeout=5.0)
 
 
 if __name__ == "__main__":

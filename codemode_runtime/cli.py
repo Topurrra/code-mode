@@ -376,8 +376,9 @@ def _via_daemon(runtime: Runtime, req: Dict[str, Any]) -> Optional[Dict[str, Any
     except (OSError, CodemodeError):
         return None
     max_resp = max(16 * 1024 * 1024, int(runtime.config.limits.get("max_value_bytes", 0)) * 2 + 1024 * 1024)
+    timeout_s = float(runtime.config.limits.get("timeout_s", 60)) + 120.0
     try:
-        resp = daemon.daemon_request(runtime.home, req, max_response_bytes=max_resp)
+        resp = daemon.daemon_request(runtime.home, req, timeout_s=timeout_s, max_response_bytes=max_resp)
     except (ConnectionRefusedError, FileNotFoundError):
         return None
     if not resp.get("ok"):
