@@ -33,7 +33,7 @@ from .jsonutil import byte_len, canonical, lookup, sha256_hex
 from .records import ExecutionStore, ExecutionView, format_ts, parse_ts
 from .sessions import SessionStore, SnippetStore, check_session_name
 from .textio import read_text
-from .truncate import budget_result, shape_of, truncate_text
+from .truncate import budget_result, columnarize, shape_of, truncate_text
 
 _ARGS_PREVIEW_CHARS = 2000
 # How long an execution may sit recorded with no process holding its lock
@@ -64,7 +64,9 @@ class Runtime:
         self.store = ExecutionStore(self.home)
         self.sessions = SessionStore(self.home)
         self.snippets = SnippetStore(self.home)
-        self.executor = SubprocessExecutor(config.executor_command, config.executor_env_passthrough)
+        self.executor = SubprocessExecutor(
+            config.executor_command, config.executor_env_passthrough, warm_pool_size=config.executor_warm_pool_size
+        )
         self.surface = "cli"  # "mcp" when served over MCP: hints then name the tool, not a command
         self._catalog: Optional[Catalog] = None
         self._catalog_lock = threading.Lock()
@@ -665,6 +667,10 @@ class Runtime:
         if full:
             out["value"] = value
             return out
+        if self.config.compact_results:
+            value, was_compact = columnarize(value)
+            if was_compact:
+                out["valueCompact"] = True
         shown, truncated, total = _apply_result_budget(value, int(self.limits["max_result_chars"]))
         out["value"] = shown
         if truncated:
@@ -919,6 +925,10 @@ class Runtime:
             elif full:
                 payload["result"] = result
             else:
+                if self.config.compact_results:
+                    result, was_compact = columnarize(result)
+                    if was_compact:
+                        payload["resultCompact"] = True
                 shown, truncated, total = _apply_result_budget(result, budget)
                 payload["result"] = shown
                 if truncated:

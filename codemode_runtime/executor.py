@@ -190,32 +190,47 @@ class SubprocessExecutor:
         command: Optional[List[str]] = None,
         env_passthrough: Optional[List[str]] = None,
         warm_pool: bool = False,
+        warm_pool_size: int = 1,
     ) -> None:
         self._command = command
         self._passthrough = list(env_passthrough or [])
         self._warm_pool = bool(warm_pool)
+        self._warm_pool_size = max(1, min(8, int(warm_pool_size)))
         self._lock = threading.Lock()
-        self._standby: Optional[SandboxProcess] = None
-        self._warming = False
-        self._warm_thread: Optional[threading.Thread] = None
+        self._standbys: List[SandboxProcess] = []
+        self._warming = 0
+        self._warm_threads: List[threading.Thread] = []
         self._closed = False
+        if self._warm_pool:
+            with self._lock:
+                self._trigger_warm_locked()
 
-    def set_warm_pool(self, enabled: bool) -> None:
+    @property
+    def _standby(self) -> Optional[SandboxProcess]:
+        return self._standbys[0] if self._standbys else None
+
+    def set_warm_pool(self, enabled: bool, size: Optional[int] = None) -> None:
+        to_kill: List[SandboxProcess] = []
         with self._lock:
             self._warm_pool = bool(enabled)
-            if enabled and not self._closed and self._standby is None and not self._warming:
+            if size is not None:
+                self._warm_pool_size = max(1, min(8, int(size)))
+            if self._warm_pool and not self._closed:
                 self._trigger_warm_locked()
-            elif not enabled and self._standby is not None:
-                proc, self._standby = self._standby, None
-                proc.kill()
+            elif not self._warm_pool and self._standbys:
+                to_kill, self._standbys = self._standbys, []
+        for proc in to_kill:
+            proc.kill()
 
     def _trigger_warm_locked(self) -> None:
-        if not self._warm_pool or self._closed or self._warming or self._standby is not None:
+        if not self._warm_pool or self._closed:
             return
-        self._warming = True
-        thread = threading.Thread(target=self._warm_one, daemon=True)
-        self._warm_thread = thread
-        thread.start()
+        self._warm_threads = [t for t in self._warm_threads if t.is_alive()]
+        while len(self._standbys) + self._warming < self._warm_pool_size:
+            self._warming += 1
+            thread = threading.Thread(target=self._warm_one, daemon=True)
+            self._warm_threads.append(thread)
+            thread.start()
 
     def _warm_one(self) -> None:
         proc: Optional[SandboxProcess] = None
@@ -235,9 +250,10 @@ class SubprocessExecutor:
                     continue
                 if frame.get("op") == "ready":
                     with self._lock:
-                        if self._closed or not self._warm_pool or self._standby is not None:
+                        if self._closed or not self._warm_pool or len(self._standbys) >= self._warm_pool_size:
                             return
-                        self._standby, proc = proc, None
+                        self._standbys.append(proc)
+                        proc = None
                     return
                 return
         except Exception:
@@ -246,16 +262,17 @@ class SubprocessExecutor:
             if proc is not None:
                 proc.kill()
             with self._lock:
-                self._warming = False
+                self._warming = max(0, self._warming - 1)
 
     def acquire(self) -> Tuple[SandboxProcess, bool]:
         """Return ``(proc, already_ready)``. Uses a pre-warmed standby process
         when one is available and still alive; otherwise starts a fresh one."""
-        with self._lock:
-            proc = self._standby
-            self._standby = None
-            warm = self._warm_pool and not self._closed
-        if proc is not None:
+        while True:
+            with self._lock:
+                proc = self._standbys.pop(0) if self._standbys else None
+                warm = self._warm_pool and not self._closed
+            if proc is None:
+                break
             if proc.exit_code() is None:
                 if warm:
                     with self._lock:
@@ -270,12 +287,14 @@ class SubprocessExecutor:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            proc, self._standby = self._standby, None
-            warm_thread, self._warm_thread = self._warm_thread, None
-        if proc is not None:
+            procs, self._standbys = self._standbys, []
+            threads, self._warm_threads = self._warm_threads, []
+        for proc in procs:
             proc.kill()
-        if warm_thread is not None and warm_thread is not threading.current_thread():
-            warm_thread.join(timeout=2.0)
+        cur = threading.current_thread()
+        for thread in threads:
+            if thread is not cur and thread.is_alive():
+                thread.join(timeout=2.0)
 
     def argv(self) -> List[str]:
         if self._command is None:

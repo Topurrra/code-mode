@@ -965,6 +965,54 @@ class CommandTools(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 config_from_dict({"connectors": {"demo": {"type": "demo"}}, "mcp": bad_mcp}, "test")
 
+    def test_P35_P36_P37_cache_args_warm_pool_and_columnarize(self):
+        from codemode_runtime.catalog import _sanitize_args_example
+        from codemode_runtime.connectors import REDACTED
+        from codemode_runtime.truncate import columnarize
+
+        sanitized = _sanitize_args_example(
+            {
+                "query": "abc",
+                "api_key": "plainval",
+                "other": "sk-1234567890abcdef",
+                "explicit": "hidden-token-value",
+                "long_str": "z" * 120,
+                "items": [1, 2, 3, 4],
+            },
+            ["hidden-token-value"],
+        )
+        assert sanitized is not None
+        self.assertEqual(sanitized["query"], "str[3]")
+        self.assertEqual(sanitized["api_key"], REDACTED)
+        self.assertEqual(sanitized["other"], REDACTED)
+        self.assertEqual(sanitized["explicit"], REDACTED)
+        self.assertEqual(sanitized["items"], ["int", "int"])
+        self.assertEqual(sanitized["long_str"], "str[120]")
+
+        for sz in (1, 2, 8):
+            c = config_from_dict({"connectors": {"demo": {"type": "demo"}}, "executor": {"warm_pool_size": sz}}, "test")
+            self.assertEqual(c.executor_warm_pool_size, sz)
+        for bad_sz in (0, -1, 9, True, "2"):
+            with self.assertRaises(ConfigError):
+                config_from_dict({"connectors": {"demo": {"type": "demo"}}, "executor": {"warm_pool_size": bad_sz}}, "test")
+
+        c_comp = config_from_dict({"connectors": {"demo": {"type": "demo"}}, "compact_results": True}, "test")
+        self.assertIs(c_comp.compact_results, True)
+        with self.assertRaises(ConfigError):
+            config_from_dict({"connectors": {"demo": {"type": "demo"}}, "compact_results": "yes"}, "test")
+
+        rows = [{"id": i, "title": "Note %d" % i, "status": "open"} for i in range(5)]
+        col, changed = columnarize(rows)
+        self.assertTrue(changed)
+        self.assertEqual([dict(zip(col["$cols"], r)) for r in col["$rows"]], rows)
+        wrapped, w_changed = columnarize({"meta": 1, "items": rows})
+        self.assertTrue(w_changed)
+        self.assertEqual(wrapped["meta"], 1)
+        self.assertEqual(wrapped["items"], col)
+        short_out, short_changed = columnarize([{"a": 1, "b": 2}])
+        self.assertFalse(short_changed)
+        self.assertEqual(short_out, [{"a": 1, "b": 2}])
+
 
 class HttpApiTools(unittest.TestCase):
     BASE = "https://api.example.com/v1"

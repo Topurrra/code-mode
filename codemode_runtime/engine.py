@@ -775,7 +775,7 @@ class Pass:
             value, _ = redact(connector.call(entry.original, item["args"], ctx), connector.secrets())
             try:
                 slot = ("applied", value, self._size(value, "the result of %s" % entry.path))
-                self.catalog.remember_result(entry, value)
+                self.catalog.remember_result(entry, value, args=item["args"], secrets=connector.secrets())
             except ToolFailure as too_large:
                 if too_large.kind != "ValueTooLarge":
                     raise

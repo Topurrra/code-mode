@@ -25,7 +25,7 @@ from .errors import ConfigError
 from .policy import Policy, policy_from_dict
 from .textio import read_text
 
-TOP_KEYS = {"connectors", "policy", "approval", "limits", "executor", "llm", "agent", "helpers", "retention", "work_dir", "guidance", "mcp"}
+TOP_KEYS = {"connectors", "policy", "approval", "limits", "executor", "llm", "agent", "helpers", "retention", "work_dir", "guidance", "mcp", "compact_results"}
 
 # Where agents are told to write their program files, unless the project
 # names another folder. The instructions name it and init keeps it out of
@@ -88,7 +88,7 @@ CONNECTOR_KEYS = {
     # An HTTP API, from its OpenAPI document: one tool per operation.
     "openapi": COMMON_CONNECTOR_KEYS | {"spec", "base_url", "headers", "query", "secrets"},
 }
-EXECUTOR_KEYS = {"command", "env_passthrough"}
+EXECUTOR_KEYS = {"command", "env_passthrough", "warm_pool_size"}
 LLM_KEYS = {"base_url", "model", "api_key", "max_turns", "timeout_s"}
 MCP_KEYS = {"expose_direct"}
 
@@ -163,8 +163,10 @@ class Config:
     call_timeouts: List[Tuple[str, float]] = field(default_factory=list)
     executor_command: Optional[List[str]] = None
     executor_env_passthrough: List[str] = field(default_factory=list)
+    executor_warm_pool_size: int = 1
     llm: Dict[str, Any] = field(default_factory=dict)
     mcp_expose_direct: List[str] = field(default_factory=list)
+    compact_results: bool = False
     agent: Optional[str] = None
     source: str = "built-in demo config"
     path: Optional[Path] = None  # the file this came from; None for the built-in config
@@ -232,9 +234,11 @@ class Config:
             "executor": {
                 "command": self.executor_command,
                 "env_passthrough": self.executor_env_passthrough,
+                "warm_pool_size": self.executor_warm_pool_size,
             },
             "llm": llm,
             "mcp": {"expose_direct": list(self.mcp_expose_direct)},
+            "compact_results": self.compact_results,
             "agent": self.agent,
             "helpers": str(self.helpers_dir) if self.helpers_dir is not None else None,
             "work_dir": self.work_dir,
@@ -454,9 +458,9 @@ def _retention(raw: Any) -> Dict[str, float]:
     return retention
 
 
-def _executor(raw: Any) -> "tuple[Optional[List[str]], List[str]]":
+def _executor(raw: Any) -> "tuple[Optional[List[str]], List[str], int]":
     if raw is None:
-        return None, []
+        return None, [], 1
     if not isinstance(raw, dict):
         raise ConfigError("executor must be an object")
     _check_keys("executor", raw, EXECUTOR_KEYS)
@@ -473,7 +477,10 @@ def _executor(raw: Any) -> "tuple[Optional[List[str]], List[str]]":
     passthrough = raw.get("env_passthrough", [])
     if not isinstance(passthrough, list) or not all(isinstance(v, str) for v in passthrough):
         raise ConfigError("executor.env_passthrough must be a list of variable names")
-    return command, list(passthrough)
+    warm_pool_size = raw.get("warm_pool_size", 1)
+    if isinstance(warm_pool_size, bool) or not isinstance(warm_pool_size, int) or not 1 <= warm_pool_size <= 8:
+        raise ConfigError("executor.warm_pool_size must be a whole number from 1 to 8; got %r" % (warm_pool_size,))
+    return command, list(passthrough), warm_pool_size
 
 
 def _llm(raw: Any, env: Mapping[str, str]) -> Dict[str, Any]:
@@ -528,7 +535,10 @@ def config_from_dict(raw: Any, source: str, env: Optional[Mapping[str, str]] = N
     if not isinstance(raw, dict):
         raise ConfigError("%s: the config must be a JSON object" % source)
     _check_keys("the config", raw, TOP_KEYS)
-    command, passthrough = _executor(raw.get("executor"))
+    command, passthrough, warm_pool_size = _executor(raw.get("executor"))
+    compact_results = raw.get("compact_results", False)
+    if not isinstance(compact_results, bool):
+        raise ConfigError("compact_results must be true or false, got %r" % (compact_results,))
     agent = raw.get("agent")
     if agent is not None and not isinstance(agent, str):
         raise ConfigError("agent must be a string")
@@ -570,8 +580,10 @@ def config_from_dict(raw: Any, source: str, env: Optional[Mapping[str, str]] = N
         approval=approval,
         executor_command=command,
         executor_env_passthrough=passthrough,
+        executor_warm_pool_size=warm_pool_size,
         llm=_llm(raw.get("llm"), env),
         mcp_expose_direct=_mcp(raw.get("mcp")),
+        compact_results=compact_results,
         agent=agent,
         source=source,
     )

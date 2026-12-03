@@ -437,6 +437,14 @@ MUTANTS += [
     ("mcp direct: direct tool skips policy enforcement", "codemode_runtime/mcp_server.py",
      '            "arguments": {"code": "call(%r, args)" % entry.path, "args": raw_args},',
      '            "arguments": {"code": "1", "args": raw_args},', UNIT),
+    ("cache: secret argument leaks into lastArgsExample", "codemode_runtime/catalog.py",
+     "        if key_name and looks_secret(key_name):", "        if False:", UNIT),
+    ("warm pool: multi-standby only parks one process", "codemode_runtime/executor.py",
+     "while len(self._standbys) + self._warming < self._warm_pool_size:",
+     "while len(self._standbys) + self._warming < 1:", UNIT),
+    ("compact_results: columnar encoding is skipped", "codemode_runtime/truncate.py",
+     "    if comp_len < raw_len:\n        return cand, True",
+     "    if False:\n        return cand, True", UNIT),
 ]
 
 

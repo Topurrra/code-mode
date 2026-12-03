@@ -834,3 +834,11 @@ Each item has an ID that the tests quote.
   `execute` on `McpServer` (without exposing `approve`), route every direct call
   through the same policy gateway and execution log, and still enforce
   `deny`/`ask` rules.
+- **P35** `lastArgsExample` in `ToolListCache` must redact secrets (by explicit
+  connector secrets, key name, or value pattern), cap long values/lists, and
+  appear in `describe()` when no static `examples` exist.
+- **P36** Multi-standby `executor.warm_pool_size` must park up to `N` ready
+  standby sandboxes concurrently and kill all of them cleanly on `close()`.
+- **P37** `compact_results: true` must losslessly encode homogeneous lists of
+  dicts as `{"$cols": [...], "$rows": [...]}` when shorter than the row list,
+  while `compact_results: false` (default) and `--full` keep raw values.

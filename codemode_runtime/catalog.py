@@ -25,7 +25,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from .connectors import Connector, redact
+from .connectors import Connector, REDACTED, looks_secret, redact, value_looks_secret
 from .errors import ToolFailure
 from .policy import Policy
 from .schema_sig import signature
@@ -247,6 +247,43 @@ def fit_schema(schema: Any, budget: int) -> Tuple[Any, int]:
 _SHAPE_CHARS = 4000  # the most a remembered result shape may take on disk
 
 
+def _sanitize_args_example(args: Any, secrets: List[str]) -> Optional[Dict[str, Any]]:
+    """Build a compact, content-free structure example of recent call arguments.
+    Never stores raw string content or secrets."""
+    if not isinstance(args, dict) or not args:
+        return None
+    cleaned = redact(args, secrets)[0]
+
+    def walk(node: Any, key_name: str = "") -> Any:
+        if key_name and looks_secret(key_name):
+            return REDACTED
+        if node is None:
+            return "null"
+        if isinstance(node, bool):
+            return "bool"
+        if isinstance(node, int):
+            return "int"
+        if isinstance(node, float):
+            return "float"
+        if isinstance(node, str):
+            if node == REDACTED or value_looks_secret(node):
+                return REDACTED
+            return "str[%d]" % len(node)
+        if isinstance(node, list):
+            return [walk(item) for item in node[:2]]
+        if isinstance(node, dict):
+            out: Dict[str, Any] = {}
+            for idx, (k, v) in enumerate(node.items()):
+                if idx >= 12:
+                    break
+                out[str(k)] = walk(v, str(k))
+            return out
+        return type(node).__name__
+
+    result = walk(cleaned)
+    return result if isinstance(result, dict) and result else None
+
+
 class ToolListCache:
     """Tool lists on disk, so that looking tools up does not have to start
     every server.
@@ -264,6 +301,7 @@ class ToolListCache:
         self._ttl = float(ttl_s)
         self._shape_lock = threading.Lock()
         self._saved_shapes: Dict[str, str] = {}
+        self._saved_args: Dict[str, str] = {}
 
     def _path(self, name: str) -> Path:
         return self._folder / ("tools-%s.json" % name)
@@ -330,11 +368,46 @@ class ToolListCache:
         except Exception:
             return None
 
+    def _args_path(self, path: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", path)[:60]
+        return self._folder / ("args-%s-%s.json" % (safe, hashlib.sha1(path.encode("utf-8")).hexdigest()[:10]))
+
+    def save_args_example(self, path: str, args: Any, secrets: List[str]) -> None:
+        """Keep one redacted example of recent call arguments for ``path``."""
+        try:
+            example = _sanitize_args_example(args, secrets)
+            if example is None:
+                return
+            example_json = json.dumps(example, ensure_ascii=True, separators=(",", ":"))
+            if len(example_json) > _SHAPE_CHARS - 40:
+                return
+            with self._shape_lock:
+                if self._saved_args.get(path) == example_json:
+                    return
+                self._folder.mkdir(parents=True, exist_ok=True)
+                target = self._args_path(path)
+                tmp = target.with_name("%s.%d.%d.tmp" % (target.name, os.getpid(), threading.get_ident()))
+                text = json.dumps({"saved": time.time(), "args": example}, ensure_ascii=True, separators=(",", ":"))
+                tmp.write_text(text, encoding="ascii")
+                os.replace(tmp, target)
+                self._saved_args[path] = example_json
+        except Exception:
+            pass
+
+    def load_args_example(self, path: str) -> Optional[Dict[str, Any]]:
+        try:
+            entry = json.loads(self._args_path(path).read_text(encoding="ascii"))
+            val = entry.get("args") if isinstance(entry, dict) else None
+            return val if isinstance(val, dict) else None
+        except Exception:
+            return None
+
     def clear(self) -> None:
         with self._shape_lock:
             self._saved_shapes.clear()
+            self._saved_args.clear()
         try:
-            for pattern in ("tools-*.json", "shape-*.json"):  # what was listed, and what was seen of results
+            for pattern in ("tools-*.json", "shape-*.json", "args-*.json"):  # what was listed, and what was seen of calls/results
                 for path in self._folder.glob(pattern):
                     path.unlink()
         except OSError:
@@ -544,6 +617,10 @@ class Catalog:
                 seen = self._cache.load_shape(entry.path)
                 if seen is not None:
                     hit["lastResultShape"] = seen
+            if not entry.examples and self._cache is not None:
+                seen_args = self._cache.load_args_example(entry.path)
+                if seen_args is not None:
+                    hit["lastArgsExample"] = seen_args
         return hit
 
     def search_with_total(
@@ -733,6 +810,10 @@ class Catalog:
             out["originalName"] = entry.original
         if entry.examples:
             out["examples"] = [dict(ex) for ex in entry.examples[:3]]
+        elif self._cache is not None:
+            seen_args = self._cache.load_args_example(entry.path)
+            if seen_args is not None:
+                out["lastArgsExample"] = seen_args
         return out
 
     def iter_entries(self, namespace: Optional[str] = None) -> List[ToolEntry]:
@@ -777,12 +858,17 @@ class Catalog:
                 out[key] = {"error": exc.to_dict()}
         return out
 
-    def remember_result(self, entry: ToolEntry, value: Any) -> None:
-        """After a successful call of a tool with no outputSchema, keep the
-        shape of its result for describe(). Never raises."""
-        if entry.output_schema is not None or self._cache is None:
+    def remember_result(
+        self, entry: ToolEntry, value: Any, args: Any = None, secrets: Optional[List[str]] = None
+    ) -> None:
+        """After a successful call, keep the shape of its result (if no
+        outputSchema) and a sanitized example of its arguments. Never raises."""
+        if self._cache is None:
             return
-        self._cache.save_shape(entry.path, value)
+        if entry.output_schema is None:
+            self._cache.save_shape(entry.path, value)
+        if args:
+            self._cache.save_args_example(entry.path, args, list(secrets or ()))
 
     def connector_for(self, entry: ToolEntry) -> Connector:
         return self._connectors[entry.connector]

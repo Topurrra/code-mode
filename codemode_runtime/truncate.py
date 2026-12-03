@@ -10,7 +10,7 @@ over half a value as if it were whole.
 from __future__ import annotations
 
 import json
-from typing import Any, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 
 def _marker(dropped: int) -> str:
@@ -163,3 +163,43 @@ class BoundedLog:
         head = "".join(self._head)
         tail = "".join(self._tail)
         return head + (_marker(self.dropped) if self.dropped else "") + tail
+
+
+def _columnarize_list(items: Any, min_rows: int) -> Tuple[Any, bool]:
+    if not isinstance(items, list) or len(items) < min_rows:
+        return items, False
+    first = items[0]
+    if not isinstance(first, dict) or len(first) < 2:
+        return items, False
+    cols = list(first.keys())
+    col_set = set(cols)
+    if not all(isinstance(row, dict) and len(row) == len(cols) and set(row.keys()) == col_set for row in items[1:]):
+        return items, False
+    cand = {"$cols": cols, "$rows": [[row[c] for c in cols] for row in items]}
+    raw_len = len(json.dumps(items, ensure_ascii=True, separators=(",", ":")))
+    comp_len = len(json.dumps(cand, ensure_ascii=True, separators=(",", ":")))
+    if comp_len < raw_len:
+        return cand, True
+    return items, False
+
+
+def columnarize(value: Any, min_rows: int = 3) -> Tuple[Any, bool]:
+    """Losslessly convert homogeneous lists of dicts into ``{"$cols": ..., "$rows": ...}``
+    when doing so produces fewer JSON bytes. Returns ``(value, changed)``."""
+    if isinstance(value, list):
+        return _columnarize_list(value, min_rows)
+    if isinstance(value, dict):
+        if "$cols" in value and "$rows" in value:
+            return value, False
+        changed = False
+        out: Dict[Any, Any] = {}
+        for k, v in value.items():
+            if isinstance(v, list):
+                nv, c = _columnarize_list(v, min_rows)
+                out[k] = nv
+                if c:
+                    changed = True
+            else:
+                out[k] = v
+        return (out, True) if changed else (value, False)
+    return value, False

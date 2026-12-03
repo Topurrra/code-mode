@@ -1287,6 +1287,70 @@ except ToolError:
                 except OSError:
                     pass
 
+    def test_P35_last_args_example_cached_and_redacted(self):
+        config = config_from_dict({
+            "connectors": {
+                "ci": {
+                    "type": "commands",
+                    "tools": {
+                        "run": {
+                            "description": "Echo inputs.",
+                            "command": [sys.executable, "-c", "print('ok')", "{query}", "{api_key}"],
+                            "params": {"query": {"type": "string"}, "api_key": {"type": "string"}},
+                        }
+                    },
+                }
+            },
+            "policy": {"default": "allow"},
+        }, "test")
+        runtime = Runtime(config, self.home, agent="test")
+        self.addCleanup(runtime.close)
+
+        res = runtime.execute('tools.ci.run(query="hello", api_key="secret-val-123")["ok"]')
+        self.assertEqual(res.get("result"), True, res)
+        desc = runtime.describe("ci.run", compact=True)
+        self.assertEqual(desc.get("lastArgsExample"), {"query": "str[5]", "api_key": "[redacted]"})
+
+    def test_P36_multi_standby_warm_pool_lifecycle(self):
+        from codemode_runtime.executor import SubprocessExecutor
+
+        ex = SubprocessExecutor(warm_pool=True, warm_pool_size=2)
+        self.addCleanup(ex.close)
+        deadline = time.monotonic() + 10.0
+        while len(ex._standbys) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len(ex._standbys), 2)
+
+        p1, ready1 = ex.acquire()
+        p2, ready2 = ex.acquire()
+        try:
+            self.assertTrue(ready1)
+            self.assertTrue(ready2)
+        finally:
+            p1.kill()
+            p2.kill()
+        ex.close()
+        self.assertEqual(len(ex._standbys), 0)
+
+    def test_P37_compact_results_lossless_columnar_mode(self):
+        cfg = config_from_dict({
+            "connectors": {"demo": {"type": "demo"}},
+            "policy": {"default": "allow"},
+            "compact_results": True,
+        }, "test")
+        runtime = Runtime(cfg, self.home, agent="test")
+        self.addCleanup(runtime.close)
+
+        res = runtime.execute("tools.demo.list_notes()")
+        self.assertEqual(res.get("status"), "completed", res)
+        self.assertTrue(res.get("resultCompact"))
+        packed = res.get("result")
+        self.assertIn("$cols", packed)
+        self.assertIn("$rows", packed)
+        reconstructed = [dict(zip(packed["$cols"], row)) for row in packed["$rows"]]
+        full = runtime.get(res["executionId"], full=True)["result"]
+        self.assertEqual(reconstructed, full)
+
 
 if __name__ == "__main__":
     unittest.main()
